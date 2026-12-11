@@ -14,6 +14,7 @@ export function useResearch() {
   const busy = computed(() => status.value === 'running')
   const lastCompletedAt = ref('')
   const taskId = ref('')
+  const receipt = ref(null)
   const executionMode = ref(isMockMode ? 'mock' : null)
   let controller
 
@@ -31,6 +32,7 @@ export function useResearch() {
     currentStep.value = 0
     logs.value = []
     taskId.value = ''
+    receipt.value = null
     executionMode.value = isMockMode ? 'mock' : null
     const startedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     const creationLog = { title: isMockMode ? '前端模拟流程开始' : '正在提交调研请求', detail: `输入靶点：${value}`, time: startedAt }
@@ -65,6 +67,15 @@ export function useResearch() {
           }
         },
       })
+      if (result.status === 'RECEIVED') {
+        receipt.value = result
+        creationLog.title = '请求已接收'
+        status.value = 'received'
+        currentStep.value = -1
+        currentMessage.value = result.message
+        logs.value.push({ title: '请求已接收', detail: result.message, time: new Date().toLocaleTimeString('zh-CN', { hour12: false }) })
+        return
+      }
       report.value = result
       executionMode.value = result.mode
       status.value = 'completed'
@@ -84,5 +95,5 @@ export function useResearch() {
 
   function cancel() { controller?.abort() }
   onBeforeUnmount(cancel)
-  return { target, report, status, progress, currentStep, currentMessage, error, logs, busy, lastCompletedAt, taskId, executionMode, generate, cancel }
+  return { target, report, receipt, status, progress, currentStep, currentMessage, error, logs, busy, lastCompletedAt, taskId, executionMode, generate, cancel }
 }

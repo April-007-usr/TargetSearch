@@ -101,11 +101,19 @@ input::placeholder, textarea::placeholder { color: #a4afb2; font-weight: 400; le
 .error-message { color: #a8453a; background: #fdf1ef; border: 1px solid #f4dcd6; padding: 12px 14px; font-size: 14px; display: flex; align-items: flex-start; gap: 9px; border-radius: 5px; margin-top: 15px; line-height: 1.6; }
 .error-message svg { flex-shrink: 0; margin-top: 3px; }
 .workflow { position: relative; margin-top: 16px; padding: 18px 24px 22px; background: #fff; border: 1px solid var(--border); border-radius: 9px; }
+.receipt-card { margin-top: 16px; padding: 22px 26px; border: 1px solid #b6dacd; border-radius: 9px; background: #f1f8f5; }
+.receipt-card h2 { display: flex; align-items: center; gap: 8px; color: var(--teal-dark); font-size: 17px; }
+.receipt-details { display: flex; flex-wrap: wrap; gap: 16px 32px; margin: 18px 0; }
+.receipt-details div { min-width: 0; }
+.receipt-details dt { margin-bottom: 6px; color: #647679; font-size: 12px; }
+.receipt-details dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.receipt-details code { font-size: 13px; }
+.receipt-card p { color: #526d66; font-size: 13px; line-height: 1.8; }
 .workflow-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .workflow-status { font-size: 12px; display: flex; align-items: center; gap: 7px; color: #7c8e91; }
 .status-dot { width: 6px; height: 6px; background: #a6b6ba; border-radius: 50%; }
-.workflow-status.running, .workflow-status.completed { color: var(--teal); }
-.running .status-dot, .completed .status-dot { background: var(--teal); }
+.workflow-status.running, .workflow-status.completed, .workflow-status.received { color: var(--teal); }
+.running .status-dot, .completed .status-dot, .received .status-dot { background: var(--teal); }
 .running .status-dot { animation: pulse 1.4s infinite; }
 .workflow-status.failed { color: #b55c4b; }
 .failed .status-dot { background: #b55c4b; }

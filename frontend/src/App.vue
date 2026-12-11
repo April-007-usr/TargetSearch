@@ -5,7 +5,7 @@ import { researchSteps } from './data/demo'
 import { useResearch } from './composables/useResearch'
 import { isMockMode, reportToMarkdown } from './services/research'
 
-const { target, report, status, progress, currentStep, currentMessage, error, logs, busy, lastCompletedAt, taskId, executionMode, generate, cancel } = useResearch()
+const { target, report, receipt, status, progress, currentStep, currentMessage, error, logs, busy, lastCompletedAt, taskId, executionMode, generate, cancel } = useResearch()
 const activeTab = ref('report')
 const activeChapter = ref('overview')
 const sourceQuery = ref('')
@@ -21,7 +21,7 @@ const sourceLabel = (id) => {
   const index = report.value?.sources.findIndex((source) => source.id === id) ?? -1
   return index < 0 ? '[待核验]' : `[${index + 1}]`
 }
-const statusLabel = computed(() => ({ idle: '等待生成', running: '正在调研', completed: isDemo.value ? '演示完成' : '生成完成', failed: '生成失败' })[status.value])
+const statusLabel = computed(() => ({ idle: '等待生成', running: '正在调研', received: '请求已接收', completed: isDemo.value ? '演示完成' : '生成完成', failed: '生成失败' })[status.value])
 const safeLink = (url) => {
   try { const link = new URL(url); return ['https:', 'http:'].includes(link.protocol) ? link.href : null } catch { return null }
 }
@@ -123,9 +123,19 @@ watch(status, (value) => { if (value === 'completed') activeTab.value = 'report'
           <div v-if="error" id="generation-error" class="error-message" role="alert"><AppIcon name="info" :size="17" />{{ error }}</div>
         </section>
 
+        <section v-if="receipt" class="receipt-card" role="status" aria-labelledby="receipt-title">
+          <h2 id="receipt-title"><AppIcon name="check" :size="20" />后端接收成功</h2>
+          <dl class="receipt-details">
+            <div><dt>接收靶点</dt><dd>{{ receipt.target }}</dd></div>
+            <div><dt>返回状态</dt><dd>{{ receipt.status }}（已接收）</dd></div>
+            <div><dt>请求 ID</dt><dd><code>{{ receipt.taskId }}</code></dd></div>
+          </dl>
+          <p>{{ receipt.message }}</p>
+        </section>
+
         <section class="workflow" aria-label="调研进度" aria-live="polite" :aria-busy="busy">
-          <div class="workflow-meta"><span :class="['workflow-status', status]"><span class="status-dot"></span>{{ statusLabel }}<span class="progress-message">{{ busy ? currentMessage : (lastCompletedAt ? `${lastCompletedAt} 更新` : '输入靶点后即可开始') }}</span></span><button v-if="busy" class="text-button" @click="cancel">停止等待</button><span v-else class="workflow-hint">{{ isDemo ? '演示流程 · 不代表真实采集进度' : '任务执行 · 进度记录 · 报告生成' }}</span></div>
-          <div v-if="taskId" class="task-id-line">任务 ID <code>{{ taskId }}</code></div>
+          <div class="workflow-meta"><span :class="['workflow-status', status]"><span class="status-dot"></span>{{ statusLabel }}<span class="progress-message">{{ status === 'received' ? '前后端请求已连通' : busy ? currentMessage : (lastCompletedAt ? `${lastCompletedAt} 更新` : '输入靶点后即可开始') }}</span></span><button v-if="busy" class="text-button" @click="cancel">停止等待</button><span v-else class="workflow-hint">{{ isDemo ? '演示流程 · 不代表真实采集进度' : '任务执行 · 进度记录 · 报告生成' }}</span></div>
+          <div v-if="taskId && !receipt" class="task-id-line">任务 ID <code>{{ taskId }}</code></div>
           <div class="step-track"><div v-for="(step, index) in researchSteps" :key="step.title" :class="['step', { current: busy && currentStep === index, done: currentStep > index, failed: status === 'failed' && currentStep === index }]"><span class="step-number"><AppIcon v-if="currentStep > index" name="check" :size="15" /><span v-else>{{ index + 1 }}</span></span><span class="step-text"><strong>{{ step.title }}</strong><small>{{ step.detail }}</small></span><div v-if="index !== researchSteps.length - 1" class="step-line"></div></div></div>
           <div v-if="busy" class="progress-track" role="progressbar" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100" aria-label="调研进度"><span :style="{ width: `${progress}%` }"></span></div>
         </section>
@@ -159,7 +169,7 @@ watch(status, (value) => { if (value === 'completed') activeTab.value = 'report'
 
             <article id="appendix" class="appendix-card"><div class="chapter-heading"><div><span class="chapter-label">附录</span><h3>信息来源与人工核验</h3></div><AppIcon name="shield" :size="20" /></div><p class="appendix-intro">{{ report.mode === 'mock' ? '来源卡片当前仅为数据库入口，尚未提供支持结论的原始记录。' : '来源详情与关键结论核验记录。' }}</p><div class="verification-grid"><div v-for="item in report.verifications" :key="item.item"><strong>{{ item.item }}</strong><p>{{ item.result }}</p></div></div><div class="notes-heading"><h4>AI 生成与人工修改说明</h4><button class="text-button" @click="editingNotes = !editingNotes"><AppIcon :name="editingNotes ? 'check' : 'edit'" :size="14" />{{ editingNotes ? '完成编辑' : '添加备注' }}</button></div><p class="ai-disclosure">{{ report.mode === 'mock' ? '当前报告由预设模板填充，未调用 AI；“生成记录”展示预设提示词和模拟步骤。' : '报告由后端调研流程生成，请结合生成记录与原始证据核验。' }}</p><textarea v-if="editingNotes" v-model="report.humanNotes" class="notes-input" rows="3" aria-label="人工修改说明" placeholder="记录人工核验内容、修改原因和仍待确认的问题；备注仅保留在当前页面，导出后可保存。"></textarea><p v-else-if="report.humanNotes" class="human-notes">{{ report.humanNotes }}</p><p v-else class="muted">暂无人工修改记录。备注仅保留在当前页面，可随报告导出。</p></article>
           </template>
-          <div v-else class="empty-state"><span class="empty-icon"><AppIcon name="file" :size="32" /></span><h2>你的下一份调研，从这里开始</h2><p>输入靶点名称，生成报告后在此查看第一步结果与证据来源。</p><button class="button button-secondary" @click="loadExample">使用 MRGPRX2 示例</button></div>
+          <div v-else-if="!receipt" class="empty-state"><span class="empty-icon"><AppIcon name="file" :size="32" /></span><h2>你的下一份调研，从这里开始</h2><p>输入靶点名称，生成报告后在此查看第一步结果与证据来源。</p><button class="button button-secondary" @click="loadExample">使用 MRGPRX2 示例</button></div>
         </section>
 
         <section v-else-if="activeTab === 'sources'" id="panel-sources" class="sources-panel" role="tabpanel" aria-labelledby="tab-sources"><div class="panel-heading"><div><h2>证据与来源</h2><p>{{ isDemo ? '以下为待接入的查询入口，未检索原始记录，也未核验报告结论。' : '查看证据内容、原始链接和核验状态。' }}</p></div><label class="source-search"><AppIcon name="search" :size="17" /><input v-model="sourceQuery" placeholder="搜索来源" aria-label="搜索来源" /></label></div><div v-if="filteredSources.length" class="sources-grid"><button v-for="source in filteredSources" :key="source.id" class="source-card" @click="openSource(source.id)"><span class="source-card-top"><span class="source-symbol"><AppIcon name="book" :size="20" /></span><span class="source-id">{{ sourceLabel(source.id) }}</span></span><strong>{{ source.name }}</strong><span class="source-kind">{{ source.kind || '原始来源' }}</span><p>{{ source.description }}</p><span class="source-card-footer"><span>{{ source.status || '待核验' }}</span><AppIcon name="chevron" :size="16" /></span></button></div><div v-else class="empty-state compact"><AppIcon name="search" :size="30" /><h3>暂无匹配来源</h3><p>试试其他关键词，或先生成一份报告。</p></div><div class="confidence-guide"><AppIcon name="info" :size="19" /><p><strong>标注口径：</strong>监管、文献、公司表示来源类型；单源表示仅有一个来源；推断表示分析判断。来源类型与证据强弱需分别评估。</p></div></section>

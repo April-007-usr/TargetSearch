@@ -43,6 +43,8 @@ export async function generateResearch(target, { onProgress, onCreated, signal }
   const created = await request('/research/tasks', { method: 'POST', body: JSON.stringify({ target }), signal })
   if (!created.taskId) throw new Error('创建任务接口缺少 taskId。')
   onCreated?.(created.taskId)
+  // 接口连通阶段只返回回执，不轮询尚未实现的状态、报告接口。
+  if (created.status === 'RECEIVED') return created
   const taskPath = `/research/tasks/${encodeURIComponent(created.taskId)}`
   const deadline = Date.now() + 20 * 60 * 1000
   while (Date.now() < deadline) {
