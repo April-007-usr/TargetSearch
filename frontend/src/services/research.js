@@ -22,7 +22,7 @@ async function request(path, options = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
     ...options,
     headers: { 'Content-Type': 'application/json', ...options.headers },
-    signal: AbortSignal.any([options.signal || new AbortController().signal, AbortSignal.timeout(30000)]),
+    signal: AbortSignal.any([options.signal || new AbortController().signal, AbortSignal.timeout(120000)]),
   })
   const body = await response.json().catch(() => null)
   if (!response.ok) throw new Error(body?.message || `请求失败（HTTP ${response.status}），请检查后端服务。`)
@@ -40,41 +40,13 @@ export async function generateResearch(target, { onProgress, onCreated, signal }
     return createDemoReport(target.toUpperCase())
   }
 
-  const created = await request('/research/tasks', { method: 'POST', body: JSON.stringify({ target }), signal })
-  if (!created.taskId) throw new Error('创建任务接口缺少 taskId。')
-  onCreated?.(created.taskId)
-  // 接口连通阶段只返回回执，不轮询尚未实现的状态、报告接口。
-  if (created.status === 'RECEIVED') return created
-  const taskPath = `/research/tasks/${encodeURIComponent(created.taskId)}`
-  const deadline = Date.now() + 20 * 60 * 1000
-  while (Date.now() < deadline) {
-    const task = await request(taskPath, { signal })
-    const status = String(task.status || '').toUpperCase()
-    onProgress?.({ step: Math.min(researchSteps.length - 1, Math.max(0, Number(task.step) || 0)), progress: Math.min(100, Math.max(0, Number(task.progress) || 0)), message: task.message || '正在调研', prompt: task.prompt || '', simulated: task.mode === 'mock', mode: task.mode, steps: task.steps })
-    if (status === 'FAILED') throw new Error(task.error || '调研失败，请稍后重试。')
-    if (status === 'COMPLETED') {
-      const report = await request(`${taskPath}/report`, { signal })
-      assertReport(report)
-      return report
-    }
-    await wait(1200, signal)
+  onProgress?.({ step: 0, progress: 0, message: '正在等待 DeepSeek 回答（单次调用）', mode: 'live' })
+  const result = await request('/research/tasks', { method: 'POST', body: JSON.stringify({ target }), signal })
+  if (result.status !== 'COMPLETED' || !result.requestId || typeof result.answer !== 'string' || !result.answer.trim()) {
+    throw new Error('后端未返回有效的模型回答，请确认已重启到当前版本。')
   }
-  throw new Error('等待调研结果超时，请检查后端任务状态。')
-}
-
-function assertReport(report) {
-  const arrays = ['judgments', 'chapters', 'pipelines', 'sources', 'verifications']
-  if (!report.target || typeof report.summary !== 'string' || !arrays.every((key) => Array.isArray(report[key]))) {
-    throw new Error('报告结构不符合约定，请参照 README 中的接口说明。')
-  }
-  if (report.chapters.length !== 1 || report.chapters[0]?.id !== 'identity' || report.judgments.length !== 0 || report.pipelines.length !== 0 ||
-      !report.chapters.every((chapter) => chapter.id && typeof chapter.title === 'string' && Array.isArray(chapter.bullets) && Array.isArray(chapter.sourceIds) &&
-        (chapter.sections == null || (Array.isArray(chapter.sections) && chapter.sections.every((section) => section.id && typeof section.title === 'string' && Array.isArray(section.paragraphs) && section.paragraphs.every((p) => typeof p.text === 'string' && ['FACT', 'INFERENCE', 'LIMITATION'].includes(p.kind) && Array.isArray(p.sourceIds))))) &&
-        [chapter.keyLimitations, chapter.collectionNotes].every((items) => items == null || (Array.isArray(items) && items.every((item) => typeof item === 'string')))) ||
-      !report.pipelines.every((pipeline) => Array.isArray(pipeline.sourceIds)) ||
-      !report.sources.every((source) => source.id && typeof source.name === 'string')) {
-    throw new Error('报告章节或来源字段不完整，请检查后端返回数据。')
-  }
+  onCreated?.(result.requestId)
+  return result
 }
 
 export function reportToMarkdown(report) {

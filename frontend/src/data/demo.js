@@ -2,8 +2,8 @@
 import { demoPrompts } from '../Prompts/demo-prompts.js'
 
 export const researchSteps = [
-  { title: '靶点身份与可药性', detail: '官方来源采集与模型分析', prompt: demoPrompts.identity },
-  { title: '生成第一步报告', detail: '结果、来源与证据缺口', prompt: demoPrompts.report },
+  { title: '靶点背景介绍', detail: 'DeepSeek 单次模型调用', prompt: demoPrompts.identity },
+  { title: '展示模型回答', detail: '回答文本与调用耗时', prompt: demoPrompts.report },
 ]
 export const sourceEntries = [
   {

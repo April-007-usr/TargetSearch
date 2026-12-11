@@ -109,6 +109,7 @@ input::placeholder, textarea::placeholder { color: #a4afb2; font-weight: 400; le
 .receipt-details dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .receipt-details code { font-size: 13px; }
 .receipt-card p { color: #526d66; font-size: 13px; line-height: 1.8; }
+.receipt-card .agent-answer { margin: 16px 0; padding: 18px; background: #fff; border-radius: 6px; color: #243c3b; font-size: 15px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .workflow-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .workflow-status { font-size: 12px; display: flex; align-items: center; gap: 7px; color: #7c8e91; }
 .status-dot { width: 6px; height: 6px; background: #a6b6ba; border-radius: 50%; }

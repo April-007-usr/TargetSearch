@@ -43,8 +43,8 @@ export function useResearch() {
         signal: controller.signal,
         onCreated(id) {
           taskId.value = id
-          creationLog.title = '任务已创建'
-          creationLog.detail = `输入靶点：${value}；任务 ID：${id}`
+          creationLog.title = '请求已完成'
+          creationLog.detail = `输入靶点：${value}；请求 ID：${id}`
           logs.value = [creationLog]
         },
         onProgress(update) {
@@ -67,13 +67,15 @@ export function useResearch() {
           }
         },
       })
-      if (result.status === 'RECEIVED') {
+      if (result.status === 'COMPLETED' && typeof result.answer === 'string') {
         receipt.value = result
-        creationLog.title = '请求已接收'
-        status.value = 'received'
-        currentStep.value = -1
+        report.value = null
+        status.value = 'completed'
+        currentStep.value = researchSteps.length
+        progress.value = 100
         currentMessage.value = result.message
-        logs.value.push({ title: '请求已接收', detail: result.message, time: new Date().toLocaleTimeString('zh-CN', { hour12: false }) })
+        lastCompletedAt.value = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+        logs.value.push({ title: 'DeepSeek 调用完成', detail: `耗时 ${result.elapsedMs} ms；未执行联网检索。`, time: lastCompletedAt.value })
         return
       }
       report.value = result

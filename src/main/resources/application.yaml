@@ -3,8 +3,17 @@ spring:
     import: optional:file:.env[.properties]
 
   ai:
+    retry:
+      # Spring AI 2.1.0：首次请求之后的重试次数，0 表示只尝试一次。
+      max-attempts: 0
     deepseek:
       api-key: ${DEEPSEEK_API_KEY}
       base-url: ${DEEPSEEK_BASE_URL}
       chat:
         model: ${DEEPSEEK_MODEL}
+        max-tokens: 1500
+
+  http:
+    clients:
+      connect-timeout: 10s
+      read-timeout: 90s

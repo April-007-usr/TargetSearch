@@ -124,13 +124,16 @@ watch(status, (value) => { if (value === 'completed') activeTab.value = 'report'
         </section>
 
         <section v-if="receipt" class="receipt-card" role="status" aria-labelledby="receipt-title">
-          <h2 id="receipt-title"><AppIcon name="check" :size="20" />后端接收成功</h2>
+          <h2 id="receipt-title"><AppIcon name="check" :size="20" />DeepSeek 回答</h2>
           <dl class="receipt-details">
             <div><dt>接收靶点</dt><dd>{{ receipt.target }}</dd></div>
-            <div><dt>返回状态</dt><dd>{{ receipt.status }}（已接收）</dd></div>
-            <div><dt>请求 ID</dt><dd><code>{{ receipt.taskId }}</code></dd></div>
+            <div><dt>返回状态</dt><dd>{{ receipt.status }}（已完成）</dd></div>
+            <div><dt>请求 ID</dt><dd><code>{{ receipt.requestId }}</code></dd></div>
+            <div><dt>耗时</dt><dd>{{ receipt.elapsedMs }} ms</dd></div>
           </dl>
           <p>{{ receipt.message }}</p>
+          <p class="agent-answer">{{ receipt.answer }}</p>
+          <p>本次仅调用模型，未查询实时数据源；关键内容需人工核验。</p>
         </section>
 
         <section class="workflow" aria-label="调研进度" aria-live="polite" :aria-busy="busy">
