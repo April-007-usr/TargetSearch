@@ -1,3 +1,10 @@
 spring:
-  application:
-    name: SearchReport
+  config:
+    import: optional:file:.env[.properties]
+
+  ai:
+    deepseek:
+      api-key: ${DEEPSEEK_API_KEY}
+      base-url: ${DEEPSEEK_BASE_URL}
+      chat:
+        model: ${DEEPSEEK_MODEL}
