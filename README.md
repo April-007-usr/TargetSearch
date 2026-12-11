@@ -12,8 +12,9 @@ controller 接受前端的请求
 
 client 访问相关网络api的http请求
 
-service 业务逻辑
+service 业务逻辑，对应数据采集作业流程七步实现，在每个类里实现api查询，agent流实现
 
 main\resources\prompts  存放所有给大模型的提示词，共有的提示词可以单独放置在当前文件夹下
 main\resources\prompts\first_targetIndentity  第一步：靶点身份与可药性 专属提示词
 
+agents 对应调用大模型的的不同任务

@@ -1,0 +1,139 @@
+package com.targetsearch.client;
+
+import com.targetsearch.config.CollectionProperties;
+import com.targetsearch.model.collection.CollectionResult.RequestAudit;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.io.IOException;
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.*;
+
+@Component
+public class OfficialApiHttpClient {
+    private final HttpClient client = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10))
+            .version(HttpClient.Version.HTTP_1_1).followRedirects(HttpClient.Redirect.NEVER).build();
+    private final CollectionProperties properties;
+    private final JsonMapper json = JsonMapper.builder().build();
+    private long nextNcbi;
+    private long nextGwas;
+
+    public OfficialApiHttpClient(CollectionProperties properties) {
+        this.properties = properties;
+        if (properties.getPageSize() < 1 || properties.getPageSize() > 100
+                || properties.getMaxPages() < 1 || properties.getMaxPages() > 20
+                || properties.getTimeout().isNegative() || properties.getTimeout().isZero()
+                || properties.getTimeout().toSeconds() > 60) {
+            throw new IllegalArgumentException("采集配置无效：page-size=1–100，max-pages=1–20，timeout>0且不超过60s");
+        }
+    }
+
+    public JsonNode get(URI uri, List<RequestAudit> audit) {
+        return exchange(uri, null, Map.of(), audit);
+    }
+
+    public JsonNode exchange(URI uri, Object body, Map<String, String> headers, List<RequestAudit> audit) {
+        Duration remaining = audit.isEmpty() ? Duration.ofSeconds(60)
+                : Duration.ofSeconds(60).minus(Duration.between(audit.get(0).requestedAt(), Instant.now()));
+        if (remaining.isZero() || remaining.isNegative()) throw new ApiFailure("本来源达到60秒采集预算，已停止后续分页");
+        pace(uri);
+        Duration timeout = properties.getTimeout().compareTo(remaining) < 0 ? properties.getTimeout() : remaining;
+        HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(timeout)
+                .header("Accept", "application/json").header("User-Agent", "TargetSearch/0.1");
+        headers.forEach(request::header);
+        if (body == null) request.GET();
+        else request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+        int index = audit.size();
+        audit.add(new RequestAudit(body == null ? "GET" : "POST", uri.toString(), body == null ? null : json.valueToTree(body), Instant.now(), null, 0, "未提供"));
+        try {
+            HttpResponse<byte[]> response = send(request.build(), timeout);
+            String release = response.headers().firstValue("x-uniprot-release")
+                    .orElse(response.headers().firstValue("x-api-version").orElse("未提供"));
+            audit.set(index, new RequestAudit(body == null ? "GET" : "POST", uri.toString(), audit.get(index).requestBody(),
+                    audit.get(index).requestedAt(), Instant.now(), response.statusCode(), release));
+            if (response.statusCode() == 204) return json.createObjectNode().put("count", 0).set("results", json.createArrayNode());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new ApiFailure("HTTP " + response.statusCode() + "，本次未自动重试");
+            }
+            byte[] bytes = response.body();
+            JsonNode value = json.readTree(new String(bytes, StandardCharsets.UTF_8));
+            if (value == null || value.isNull()) throw new ApiFailure("官方接口未返回有效JSON");
+            return value;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ApiFailure("采集被中断");
+        } catch (HttpTimeoutException e) {
+            throw new ApiFailure("官方接口请求超时");
+        } catch (IOException e) {
+            throw new ApiFailure("官方接口连接或响应读取失败（" + e.getClass().getSimpleName() + "）");
+        } catch (tools.jackson.core.JacksonException e) {
+            throw new ApiFailure("官方接口JSON解析失败");
+        }
+    }
+
+    private HttpResponse<byte[]> send(HttpRequest request, Duration timeout) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<byte[]>> pending = client.sendAsync(request, info -> new LimitedBodySubscriber());
+        try { return pending.get(Math.max(1, timeout.toMillis()), TimeUnit.MILLISECONDS); }
+        catch (TimeoutException e) {
+            pending.cancel(true);
+            throw new HttpTimeoutException("响应体读取超时");
+        } catch (InterruptedException e) {
+            pending.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException io) throw io;
+            throw new IOException("官方接口请求失败", e.getCause());
+        }
+    }
+
+    /** 整个响应体受请求超时和大小上限约束，避免只对响应头设置超时。 */
+    private static class LimitedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
+        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        private Flow.Subscription subscription;
+        public CompletionStage<byte[]> getBody() { return result; }
+        public void onSubscribe(Flow.Subscription subscription) { this.subscription = subscription; subscription.request(1); }
+        public void onNext(List<ByteBuffer> buffers) {
+            for (ByteBuffer buffer : buffers) {
+                if ((long) output.size() + buffer.remaining() > 2_000_000) {
+                    subscription.cancel();
+                    result.completeExceptionally(new IOException("单次响应超过2MB采集上限"));
+                    return;
+                }
+                byte[] bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                output.writeBytes(bytes);
+            }
+            subscription.request(1);
+        }
+        public void onError(Throwable error) { result.completeExceptionally(error); }
+        public void onComplete() { result.complete(output.toByteArray()); }
+    }
+
+    // 同一进程内共享速率限制；不向NCBI传密钥，使用低于3次/秒的间隔。
+    private synchronized void pace(URI uri) {
+        String host = uri.getHost();
+        long now = System.nanoTime();
+        long next = "eutils.ncbi.nlm.nih.gov".equals(host) ? nextNcbi : "www.ebi.ac.uk".equals(host)
+                && uri.getPath().contains("/gwas/") ? nextGwas : now;
+        if (next > now) {
+            try { java.util.concurrent.TimeUnit.NANOSECONDS.sleep(next - now); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new ApiFailure("采集被中断"); }
+        }
+        if ("eutils.ncbi.nlm.nih.gov".equals(host)) nextNcbi = System.nanoTime() + 400_000_000L;
+        if ("www.ebi.ac.uk".equals(host) && uri.getPath().contains("/gwas/")) nextGwas = System.nanoTime() + 700_000_000L;
+    }
+
+    public static class ApiFailure extends RuntimeException {
+        public ApiFailure(String message) { super(message); }
+    }
+}

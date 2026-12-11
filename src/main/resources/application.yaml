@@ -17,3 +17,10 @@ spring:
     clients:
       connect-timeout: 10s
       read-timeout: 90s
+
+research:
+  collection:
+    timeout: 20s
+    page-size: 20
+    max-pages: 20
+    omim-api-key: ${OMIM_API_KEY:}

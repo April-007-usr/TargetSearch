@@ -1,2 +1,0 @@
-请简要介绍以下靶点：
-<target>{target}</target>

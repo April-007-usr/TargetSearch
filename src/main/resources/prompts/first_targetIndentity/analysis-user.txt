@@ -1,0 +1,10 @@
+请对靶点 {target} 撰写第一章中的小节 {sectionTitle}（编号 {sectionId}）。只输出这个小节的正文，不输出标题、其他小节或全章结语。
+以下是完整章节框架，用于理解范围；本次仅执行其中指定小节。程序负责组装完整章节及标题。
+<chapter_framework>
+{chapterFramework}
+</chapter_framework>
+
+以下JSON包含已核验身份，以及官方API采集状态和实际提供给你的证据。请先核对来源状态和输入覆盖，再依据框架和系统证据规则写作。
+<collection_evidence>
+{evidence}
+</collection_evidence>
