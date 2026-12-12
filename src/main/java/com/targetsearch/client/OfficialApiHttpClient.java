@@ -35,6 +35,12 @@ public class OfficialApiHttpClient {
                 || properties.getTimeout().toSeconds() > 60) {
             throw new IllegalArgumentException("采集配置无效：page-size=1–100，max-pages=1–20，timeout>0且不超过60s");
         }
+        if (properties.getGwasTimeout().isZero() || properties.getGwasTimeout().isNegative()
+                || properties.getGwasTimeout().compareTo(Duration.ofSeconds(60)) > 0
+                || properties.getGwasBudget().compareTo(properties.getGwasTimeout()) < 0
+                || properties.getGwasBudget().compareTo(Duration.ofSeconds(180)) > 0
+                || properties.getGwasMaxAttempts() < 1 || properties.getGwasMaxAttempts() > 3)
+            throw new IllegalArgumentException("GWAS配置无效：timeout>0且不超过60s，budget>=timeout且不超过180s，max-attempts=1–3");
     }
 
     public JsonNode get(URI uri, List<RequestAudit> audit) {
@@ -42,11 +48,20 @@ public class OfficialApiHttpClient {
     }
 
     public JsonNode exchange(URI uri, Object body, Map<String, String> headers, List<RequestAudit> audit) {
-        Duration remaining = audit.isEmpty() ? Duration.ofSeconds(60)
-                : Duration.ofSeconds(60).minus(Duration.between(audit.get(0).requestedAt(), Instant.now()));
-        if (remaining.isZero() || remaining.isNegative()) throw new ApiFailure("本来源达到60秒采集预算，已停止后续分页");
+        return exchange(uri, body, headers, audit, properties.getTimeout(), Duration.ofSeconds(60));
+    }
+
+    public JsonNode get(URI uri, List<RequestAudit> audit, Duration requestTimeout, Duration sourceBudget) {
+        return exchange(uri, null, Map.of(), audit, requestTimeout, sourceBudget);
+    }
+
+    private JsonNode exchange(URI uri, Object body, Map<String, String> headers, List<RequestAudit> audit,
+            Duration requestTimeout, Duration sourceBudget) {
         pace(uri);
-        Duration timeout = properties.getTimeout().compareTo(remaining) < 0 ? properties.getTimeout() : remaining;
+        Duration remaining = audit.isEmpty() ? sourceBudget
+                : sourceBudget.minus(Duration.between(audit.get(0).requestedAt(), Instant.now()));
+        if (remaining.isZero() || remaining.isNegative()) throw new ApiFailure("本来源达到" + sourceBudget.toSeconds() + "秒采集预算，已停止后续请求");
+        Duration timeout = requestTimeout.compareTo(remaining) < 0 ? requestTimeout : remaining;
         HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header("Accept", "application/json").header("User-Agent", "TargetSearch/0.1");
         headers.forEach(request::header);
@@ -62,7 +77,8 @@ public class OfficialApiHttpClient {
                     audit.get(index).requestedAt(), Instant.now(), response.statusCode(), release));
             if (response.statusCode() == 204) return json.createObjectNode().put("count", 0).set("results", json.createArrayNode());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new ApiFailure("HTTP " + response.statusCode() + "，本次未自动重试");
+                boolean retryable = List.of(429, 500, 502, 503, 504).contains(response.statusCode());
+                throw new ApiFailure("HTTP " + response.statusCode(), retryable, retryAfter(response));
             }
             byte[] bytes = response.body();
             JsonNode value = json.readTree(new String(bytes, StandardCharsets.UTF_8));
@@ -72,12 +88,26 @@ public class OfficialApiHttpClient {
             Thread.currentThread().interrupt();
             throw new ApiFailure("采集被中断");
         } catch (HttpTimeoutException e) {
-            throw new ApiFailure("官方接口请求超时");
+            throw new ApiFailure("官方接口请求超时（本次上限" + timeout.toMillis() + "ms）", true, Duration.ZERO);
         } catch (IOException e) {
-            throw new ApiFailure("官方接口连接或响应读取失败（" + e.getClass().getSimpleName() + "）");
+            throw new ApiFailure("官方接口连接或响应读取失败（" + e.getClass().getSimpleName() + "）", true, Duration.ZERO);
         } catch (tools.jackson.core.JacksonException e) {
             throw new ApiFailure("官方接口JSON解析失败");
+        } finally {
+            RequestAudit current = audit.get(index);
+            if (current.retrievedAt() == null) audit.set(index, new RequestAudit(current.method(), current.url(),
+                    current.requestBody(), current.requestedAt(), Instant.now(), current.httpStatus(), current.release()));
         }
+    }
+
+    private Duration retryAfter(HttpResponse<?> response) {
+        String value = response.headers().firstValue("Retry-After").orElse("");
+        try {
+            if (value.matches("[0-9]+")) return Duration.ofSeconds(Long.parseLong(value));
+            Duration delay = Duration.between(Instant.now(), java.time.ZonedDateTime.parse(value,
+                    java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+            return delay.isNegative() ? Duration.ZERO : delay;
+        } catch (RuntimeException e) { return Duration.ZERO; }
     }
 
     private HttpResponse<byte[]> send(HttpRequest request, Duration timeout) throws IOException, InterruptedException {
@@ -134,6 +164,13 @@ public class OfficialApiHttpClient {
     }
 
     public static class ApiFailure extends RuntimeException {
-        public ApiFailure(String message) { super(message); }
+        private final boolean retryable;
+        private final Duration retryAfter;
+        public ApiFailure(String message) { this(message, false, Duration.ZERO); }
+        public ApiFailure(String message, boolean retryable, Duration retryAfter) {
+            super(message); this.retryable = retryable; this.retryAfter = retryAfter;
+        }
+        public boolean retryable() { return retryable; }
+        public Duration retryAfter() { return retryAfter; }
     }
 }

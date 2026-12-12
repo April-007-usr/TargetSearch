@@ -1,0 +1,34 @@
+{
+  "evidenceId": "methods:interpretation",
+  "methodVersion": "2026-12-11",
+  "scope": "方法解释，不能作为本靶点的新事实证据",
+  "tractability": {
+    "source": "https://platform-docs.opentargets.org/target/tractability",
+    "Druggable Family": "家族属于平台采用的可药家族分类；不是本靶点的药理学或临床验证",
+    "High-Quality Ligand": "按平台ChEMBL筛选条件识别的配体线索；标签本身不提供具体配体的效力、选择性或体内性质",
+    "Structure with Ligand": "平台标注存在与小分子结合的实验结构；须进一步核对具体结构与配体",
+    "High-Quality Pocket/Med-Quality Pocket": "基于平台口袋评估条件；未命中不等同不存在可结合口袋",
+    "Approved Drug/Advanced Clinical/Phase 1 Clinical": "平台收录的对应阶段临床先例；未命中仅限本次数据范围，不代表全球管线断言"
+  },
+  "datasources": {
+    "source": "https://platform-docs.opentargets.org/evidence",
+    "gwas_credible_sets": "遗传关联：精细定位GWAS与locus-to-gene预测；resourceScore/L2G评分不等于已证明因果关系",
+    "gene_burden": "遗传关联：稀有变异负担检验；结合统计方法、样本量和功能后果解读",
+    "eva": "遗传关联：ClinVar胚系变异证据，经EVA提供；不是另一份独立于ClinVar的重复验证",
+    "europepmc": "文献共现/文本挖掘；来源分数不能作为人遗传因果评分"
+  },
+  "credibleSetInterpretation": {
+    "source": "https://raw.githubusercontent.com/opentargets/platform-api-nextgen/main/schema.graphql",
+    "fineMappingVersusGeneAssignment": "PICS/SuSiE是可信集精细定位方法，L2G是基因归因预测，两者不能混称为同一个映射方法",
+    "qualityControls": "质量控制标记不代表独立重复验证。只有提供官方定义时才解释具体标记；未定义标记不能凭名称猜测",
+    "effectSize": "不同表型的beta不能直接比较；没有性状单位及研究模型时不判断其临床大小"
+  },
+  "gwasStatistics": {
+    "source": "https://www.ebi.ac.uk/gwas/docs/methods/criteria/",
+    "referenceSource": "https://www.ebi.ac.uk/gwas/docs/faq/",
+    "conventionalGenomeWideReference": 5e-8,
+    "scope": "常用全基因组显著性参考阈值，不是对每项研究预设的统一判定规则；GWAS Catalog收录关联不等于均达到该阈值",
+    "pValueMeaning": "p值衡量统计证据，不是效应大小、临床意义或因果概率；科学计数法按实际指数解释量级",
+    "effectSizeMeaning": "beta须结合性状、单位和模型；跨性状不能直接比较。缺少效应量时不能判定弱/强效应"
+  }
+}

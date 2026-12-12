@@ -26,6 +26,7 @@ public class IdentitySourceClients {
                 case "ensembl" -> ensembl(buffer, identity);
                 case "interpro" -> interpro(buffer, identity);
                 case "open-targets" -> openTargets(buffer, identity);
+                case "open-targets-genetics" -> { return collectGeneticEvidence(identity, collect("open-targets", identity)); }
                 case "gwas" -> gwas(buffer, identity);
                 case "omim" -> omim(buffer, identity);
                 case "clinvar" -> clinvar(buffer, identity);
@@ -106,13 +107,83 @@ public class IdentitySourceClients {
         b.truncated();
     }
 
+    public SourceResult collectGeneticEvidence(Identity identity, SourceResult associations) {
+        SourceBuffer buffer = new SourceBuffer("open-targets-genetics");
+        try { openTargetsGenetics(buffer, identity, associations); }
+        catch (OfficialApiHttpClient.ApiFailure e) {
+            buffer.status = SourceStatus.FAILED; buffer.complete = false; buffer.limitations.add(e.getMessage());
+        } catch (RuntimeException e) {
+            buffer.status = SourceStatus.FAILED; buffer.complete = false;
+            buffer.limitations.add("Open Targets具体遗传证据响应结构或配置异常（" + e.getClass().getSimpleName() + "）");
+        }
+        return buffer.result();
+    }
+
+    private void openTargetsGenetics(SourceBuffer b, Identity id, SourceResult associations) {
+        b.metadata.put("apiSchema", "Open Targets 26.12+");
+        b.metadata.put("queryScope", "target.evidences; explicit diseases from collected direct associatedDiseases; selected human genetics datasources");
+        b.metadata.put("associationScopeComplete", associations.complete());
+        b.require(associations.status() == SourceStatus.SUCCESS || associations.status() == SourceStatus.NO_HITS,
+                "关联清单不可用，未执行具体遗传证据查询；不能视为没有遗传证据");
+        Set<String> diseases = new LinkedHashSet<>();
+        for (JsonNode row : associations.records()) {
+            String disease = row.path("disease").path("id").asText();
+            if (!disease.isBlank()) diseases.add(disease);
+        }
+        b.metadata.put("queriedDiseaseCount", diseases.size());
+        if (!associations.complete()) b.limitations.add("关联疾病清单未采集完整，具体遗传证据仅覆盖已提供的疾病范围");
+        if (diseases.isEmpty()) {
+            b.require(associations.complete() && associations.total() == 0, "关联清单没有可用疾病ID，未执行明细查询");
+            b.total = 0; b.complete = true; return;
+        }
+        b.limitations.add("具体遗传证据与靶点—疾病汇总分开采集；PMID和研究编号不表示已阅读原文。L2G是预测，不是因果确证。");
+        String query = """
+                query TargetGeneticEvidence($id:String!,$diseases:[String!]!,$index:Int!,$size:Int!){target(ensemblId:$id){id approvedSymbol
+                  evidences(efoIds:$diseases,datasourceIds:[gwas_credible_sets,gene_burden,eva,uniprot_variants,orphanet,clingen,genomics_england,gene2phenotype],
+                    page:{index:$index,size:$size}){count rows{
+                    id datasourceId datatypeId score resourceScore disease{id name} target{id}
+                    studyId studyOverview studySampleSize studyCases ancestry pValueMantissa pValueExponent
+                    beta betaConfidenceIntervalLower betaConfidenceIntervalUpper oddsRatio oddsRatioConfidenceIntervalLower oddsRatioConfidenceIntervalUpper
+                    clinicalSignificances confidence literature variantRsId variant{variantId} qualityControls
+                    credibleSet{credibleSetId studyId leadVariantId fineMappingMethod confidence
+                      leadPValueMantissa leadPValueExponent leadBeta leadStandardError leadSampleSize qualityControls
+                      study{id traitFromSource nSamples nCases nControls pubmedId}}
+                  }}}}
+                """;
+        Set<String> seen = new HashSet<>();
+        for (int page = 0; page < max(); page++) {
+            JsonNode response = http.exchange(URI.create(properties.getEndpoints().get("open-targets")),
+                    Map.of("query", query, "variables", Map.of("id", id.ensemblGeneId(), "diseases", List.copyOf(diseases), "index", page, "size", size())), Map.of(), b.requests);
+            b.require(!response.hasNonNull("errors"), "Open Targets具体遗传证据GraphQL返回errors，不能视为没有证据");
+            JsonNode target = response.path("data").path("target");
+            b.require(id.ensemblGeneId().equals(target.path("id").asText())
+                    && id.symbol().equalsIgnoreCase(target.path("approvedSymbol").asText()), "Open Targets具体遗传证据靶点身份不一致");
+            JsonNode evidence = target.path("evidences");
+            b.require(evidence.path("count").isNumber() && evidence.path("rows").isArray(), "Open Targets具体遗传证据缺少count/rows");
+            b.total = evidence.path("count").asLong();
+            for (JsonNode record : evidence.path("rows")) {
+                b.require(!record.path("id").asText().isBlank() && seen.add(record.path("id").asText()), "Open Targets具体遗传证据编号缺失或分页重复");
+                b.require(id.ensemblGeneId().equals(record.path("target").path("id").asText()), "Open Targets遗传记录靶点不一致");
+                b.require(diseases.contains(record.path("disease").path("id").asText()), "Open Targets遗传记录疾病越出本次查询范围");
+                b.records.add(record);
+            }
+            if (b.records.size() >= b.total) { finish(b); b.complete = associations.complete(); return; }
+            b.require(!evidence.path("rows").isEmpty(), "Open Targets具体遗传证据分页提前返回空结果");
+        }
+        b.truncated();
+    }
+
     private void gwas(SourceBuffer b, Identity id) {
         b.metadata.put("apiVersion", "v2");
         b.metadata.put("extendedGeneset", false);
+        b.metadata.put("requestTimeoutMs", properties.getGwasTimeout().toMillis());
+        b.metadata.put("sourceBudgetMs", properties.getGwasBudget().toMillis());
+        b.metadata.put("maxAttemptsPerPage", properties.getGwasMaxAttempts());
         b.limitations.add("按mapped_gene获取的位置/邻近基因关联，不等于证明该基因是因果基因；保留全部p值，不自行筛为显著关联。");
         for (int page = 0; page < max(); page++) {
-            JsonNode data = get(b, base(b) + "/associations?mapped_gene=" + id.symbol()
+            URI uri = URI.create(base(b) + "/associations?mapped_gene=" + id.symbol()
                     + "&extended_geneset=false&page=" + page + "&size=" + size());
+            JsonNode data = gwasPage(b, uri);
             JsonNode info = data.path("page");
             b.require(info.path("totalElements").isNumber() && info.path("totalPages").isNumber(), "GWAS v2响应缺少page元数据");
             b.total = info.path("totalElements").asLong();
@@ -123,6 +194,22 @@ public class IdentitySourceClients {
             b.require(!rows.isEmpty(), "GWAS分页提前返回空结果");
         }
         b.truncated();
+    }
+
+    private JsonNode gwasPage(SourceBuffer b, URI uri) {
+        for (int attempt = 1; ; attempt++) {
+            try { return http.get(uri, b.requests, properties.getGwasTimeout(), properties.getGwasBudget()); }
+            catch (OfficialApiHttpClient.ApiFailure failure) {
+                if (!failure.retryable() || attempt >= properties.getGwasMaxAttempts()) throw failure;
+                long delay = Math.max(1000, failure.retryAfter().toMillis());
+                long elapsed = b.requests.isEmpty() ? 0 : java.time.Duration.between(b.requests.get(0).requestedAt(), java.time.Instant.now()).toMillis();
+                // 不提前忽略 Retry-After，也不因重试突破来源预算或长时间阻塞线程。
+                if (delay > 30_000 || elapsed + delay >= properties.getGwasBudget().toMillis()) throw failure;
+                b.limitations.add("GWAS临时请求失败（" + failure.getMessage() + "），等待后进行第" + (attempt + 1) + "次尝试；每次尝试保留审计");
+                try { Thread.sleep(delay); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new OfficialApiHttpClient.ApiFailure("GWAS采集被中断"); }
+            }
+        }
     }
 
     private void omim(SourceBuffer b, Identity id) {

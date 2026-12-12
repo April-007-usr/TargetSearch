@@ -19,7 +19,7 @@ public record CollectionResult(String requestId, String target, String status, I
             List<JsonNode> records, JsonNode metadata, List<RequestAudit> requests, List<String> limitations) {}
 
     public record Analysis(String status, String answer, long elapsedMs, String message,
-            List<InputCoverage> inputCoverage, List<SectionAnalysis> sections) {}
+            List<InputCoverage> inputCoverage, List<SectionAnalysis> sections, JsonNode interpretationGuide) {}
     public record SectionAnalysis(String id, String title, String status, String answer, long elapsedMs,
             String message, List<InputCoverage> inputCoverage) {}
     public record InputCoverage(String source, int collectedRecords, int providedRecords, boolean metadataIncluded,

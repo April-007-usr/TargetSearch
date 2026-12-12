@@ -2,6 +2,15 @@ spring:
   config:
     import: optional:file:.env[.properties]
 
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: ${REDIS_DATABASE:0}
+      connect-timeout: 2s
+      timeout: 3s
+
   ai:
     retry:
       # Spring AI 2.1.0：首次请求之后的重试次数，0 表示只尝试一次。
@@ -19,8 +28,13 @@ spring:
       read-timeout: 90s
 
 research:
+  task:
+    retention: ${RESEARCH_TASK_RETENTION:PT24H}
   collection:
     timeout: 20s
     page-size: 20
     max-pages: 20
+    gwas-timeout: 35s
+    gwas-budget: 90s
+    gwas-max-attempts: 2
     omim-api-key: ${OMIM_API_KEY:}

@@ -3,15 +3,22 @@ package com.targetsearch;
 import com.targetsearch.model.collection.CollectionResult.*;
 import com.targetsearch.service.IdentityEvidenceService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 import java.util.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.springframework.core.io.ClassPathResource;
 import static org.junit.jupiter.api.Assertions.*;
 
 class IdentityEvidenceServiceTest {
     private final JsonMapper json = JsonMapper.builder().build();
-    private final IdentityEvidenceService service = new IdentityEvidenceService();
+    private final IdentityEvidenceService service;
+    IdentityEvidenceServiceTest() throws java.io.IOException {
+        service = new IdentityEvidenceService(new ClassPathResource("prompts/first_targetIndentity/evidence-methods.json"));
+    }
     private final Identity identity = new Identity("MRGPRX2", "HGNC:17983", "ENSG00000183695", "Q96LB1", 9606, "Homo sapiens", true, List.of());
 
     @Test void uniprotNestedEvidenceListsDoNotCrowdOutProteinAndDomains() {
@@ -55,7 +62,7 @@ class IdentityEvidenceServiceTest {
         assertEquals(1, input.path("statistics").path("multiGeneRecords").asInt());
         assertTrue(prepared.references().contains("clinvar:200"));
         assertTrue(prepared.references().contains("clinvar:summary"));
-        var groups = input.path("statistics").path("germline_classification").path("classificationCounts").path("groups");
+        var groups = prepared.coverage().get(0).statistics().path("germline_classification").path("classificationCounts").path("groups");
         assertEquals(199, groups.get(0).path("count").asInt());
         assertEquals("Pathogenic", groups.get(1).path("label").asText());
         assertEquals(200, prepared.coverage().get(0).summarizedRecords());
@@ -86,6 +93,87 @@ class IdentityEvidenceServiceTest {
         assertTrue(prepared.references().contains("gwas:status"));
         assertEquals(0, prepared.coverage().get(0).summarizedRecords());
         assertEquals(1, prepared.coverage().get(0).collectedRecords());
+    }
+
+    @Test void importantProteinAnnotationsSurviveAndLongerTextEndsAtSentenceBoundary() {
+        ObjectNode protein = json.createObjectNode().put("primaryAccession", "Q96LB1");
+        var comments = protein.putArray("comments");
+        String function = "An experimentally annotated receptor function is supported by this study. ".repeat(34);
+        comments.addObject().put("commentType", "FUNCTION").putArray("texts").addObject().put("value", function);
+        comments.addObject().put("commentType", "ACTIVITY REGULATION").putArray("texts").addObject()
+                .put("value", "Activated by ligand A. Inhibited by ligand B (By similarity).");
+        comments.addObject().put("commentType", "TISSUE SPECIFICITY").putArray("texts").addObject().put("value", "Expressed in mast cells.");
+        JsonNode input = input(service.prepare(identity, List.of(source("uniprot", List.of(protein), 1, true)), "1.1"));
+        JsonNode data = input.path("records").get(0).path("data");
+        assertEquals(function, data.path("comments").get(0).path("texts").get(0).asText());
+        assertTrue(data.toString().contains("ligand B (By similarity)"));
+        assertTrue(data.toString().contains("Expressed in mast cells."));
+        ((ObjectNode) comments.get(0).path("texts").get(0)).put("value", function.repeat(3));
+        data = input(service.prepare(identity, List.of(source("uniprot", List.of(protein), 1, true)), "1.1")).path("records").get(0).path("data");
+        assertTrue(data.has("projectionLimits"));
+        assertTrue(data.path("comments").get(0).path("texts").get(0).asText().endsWith("study. [TRUNCATED AFTER COMPLETE SENTENCE]"));
+    }
+
+    @Test void clinvarCrossTabPreservesClassificationGeneScopeReviewAndVariantTypeTogether() {
+        List<JsonNode> rows = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            ObjectNode row = json.createObjectNode().put("uid", "v" + i).put("obj_type", i < 2 ? "copy number loss" : "single nucleotide variant");
+            row.putObject("germline_classification").put("description", i == 3 ? "Benign" : "Pathogenic")
+                    .put("review_status", i < 2 ? "reviewed by expert panel" : "no assertion criteria provided");
+            var genes = row.putArray("genes");
+            genes.addObject().put("symbol", "MRGPRX2");
+            if (i < 2) genes.addObject().put("symbol", "OTHER");
+            rows.add(row);
+        }
+        JsonNode stats = input(service.prepare(identity, List.of(source("clinvar", rows, 4, true)), "1.3")).path("statistics");
+        JsonNode cross = stats.path("germline_classification").path("classificationGeneReviewCrossTab");
+        assertEquals(3, cross.size());
+        assertEquals(2, cross.get(0).path("count").asInt());
+        assertEquals("Pathogenic", cross.get(0).path("classification").asText());
+        assertEquals("multi_gene", cross.get(0).path("geneScope").asText());
+        assertEquals("copy number loss", cross.get(0).path("variantType").asText());
+        assertEquals("reviewed by expert panel", cross.get(0).path("reviewStatus").asText());
+        assertEquals(0, stats.path("germline_classification").path("otherCombinationRecords").asInt());
+        JsonNode scopes = stats.path("germline_classification").path("byGeneScope");
+        assertEquals("single_gene", scopes.get(0).path("geneScope").asText());
+        assertEquals(2, scopes.get(0).path("recordCount").asInt());
+        assertEquals(2, scopes.get(1).path("recordCount").asInt());
+        assertFalse(stats.path("germline_classification").has("classificationCounts"));
+    }
+
+    @Test void pValueOrderAndInterpretationAreComputedWithoutCallingItAnEffectSize() {
+        ObjectNode row = json.createObjectNode().put("association_id", 1).put("p_value", 0.000006);
+        var prepared = service.prepare(identity, List.of(source("gwas", List.of(row), 1, true)), "1.3");
+        JsonNode explanation = input(prepared).path("records").get(0).path("data").path("computedPValueInterpretation");
+        assertEquals("6E-6", explanation.path("scientificNotation").asText());
+        assertEquals(-6, explanation.path("orderOfMagnitudeExponent").asInt());
+        assertFalse(explanation.path("belowConventionalGenomeWideReference").asBoolean());
+        assertTrue(prepared.references().contains("methods:interpretation"));
+        assertFalse(json.readTree(prepared.context()).path("interpretationGuide").isMissingNode());
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "research.identity.snapshot", matches = ".+")
+    void replaysSavedCollectionWithoutCallingAnyExternalService() throws Exception {
+        JsonNode saved = json.readTree(Files.readString(Path.of(System.getProperty("research.identity.snapshot"))));
+        Identity savedIdentity = json.treeToValue(saved.path("identity"), Identity.class);
+        List<SourceResult> savedSources = new ArrayList<>();
+        for (JsonNode source : saved.path("sources")) savedSources.add(json.treeToValue(source, SourceResult.class));
+        for (String section : List.of("1.1", "1.2", "1.3")) {
+            Set<String> names = switch (section) {
+                case "1.1" -> Set.of("hgnc", "uniprot", "ensembl", "interpro");
+                case "1.2" -> Set.of("open-targets", "open-targets-genetics");
+                default -> Set.of("gwas", "omim", "clinvar");
+            };
+            var prepared = service.prepare(savedIdentity, savedSources.stream().filter(source -> names.contains(source.source())).toList(), section);
+            System.out.printf("Section %s evidenceChars=%d%n", section, prepared.context().length());
+            for (var coverage : prepared.coverage()) {
+                System.out.printf("  %s collected=%d summarized=%d representatives=%d limited=%s%n", coverage.source(),
+                        coverage.collectedRecords(), coverage.summarizedRecords(), coverage.providedRecords(), coverage.limited());
+                if (coverage.summarizedRecords() > 0) assertEquals(coverage.collectedRecords(), coverage.summarizedRecords());
+                if ("uniprot".equals(coverage.source())) assertEquals(coverage.collectedRecords(), coverage.providedRecords());
+            }
+        }
     }
 
     private JsonNode input(IdentityEvidenceService.Prepared prepared) { return json.readTree(prepared.context()).path("sources").get(0); }

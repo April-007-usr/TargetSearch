@@ -8,5 +8,5 @@ export const workflowSteps = [
   { id: 'strategy', title: '差异化策略', detail: '分子、适应症与递送' },
   { id: 'assessment', title: '综合评估', detail: '证据、机会与风险' },
 ]
-export const sourceNames = { hgnc: 'HGNC', uniprot: 'UniProt', ensembl: 'Ensembl', interpro: 'InterPro', 'open-targets': 'Open Targets', gwas: 'GWAS Catalog', omim: 'OMIM', clinvar: 'ClinVar' }
+export const sourceNames = { hgnc: 'HGNC', uniprot: 'UniProt', ensembl: 'Ensembl', interpro: 'InterPro', 'open-targets': 'Open Targets', 'open-targets-genetics': 'Open Targets 遗传研究证据', gwas: 'GWAS Catalog', omim: 'OMIM', clinvar: 'ClinVar' }
 export const sourceStatuses = { SUCCESS: '采集成功', NO_HITS: '查询无命中', FAILED: '采集失败', NOT_CONFIGURED: '未配置' }
