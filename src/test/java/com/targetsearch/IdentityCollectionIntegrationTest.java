@@ -5,6 +5,12 @@ import com.sun.net.httpserver.HttpServer;
 import com.targetsearch.client.OfficialApiHttpClient;
 import com.targetsearch.config.CollectionProperties;
 import com.targetsearch.service.IdentityCollectionService;
+import com.targetsearch.service.StructureService;
+import com.targetsearch.service.ResearchOrchestrator;
+import com.targetsearch.service.TaskService;
+import com.targetsearch.agents.StructureAgent;
+import com.targetsearch.model.collection.CollectionResult;
+import com.targetsearch.task.*;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -35,14 +41,17 @@ class IdentityCollectionIntegrationTest {
     private static volatile String omimKey = "";
     private static final ConcurrentMap<String, JsonNode> MODEL_REQUESTS = new ConcurrentHashMap<>();
     private static final HttpServer SERVER = server();
+    private static volatile CountDownLatch structureAnalyzed = new CountDownLatch(1);
     @LocalServerPort int port;
     @Autowired CollectionProperties properties;
     @Autowired OfficialApiHttpClient api;
     @Autowired IdentityCollectionService identityService;
+    @Autowired StructureService structureService;
+    @Autowired StructureAgent structureAgent;
 
     @DynamicPropertySource
     static void config(DynamicPropertyRegistry registry) {
-        for (String source : List.of("hgnc", "uniprot", "ensembl", "interpro", "open-targets", "gwas", "omim", "clinvar")) {
+        for (String source : List.of("hgnc", "uniprot", "ensembl", "interpro", "open-targets", "gwas", "omim", "clinvar", "rcsb", "pdbe")) {
             registry.add("research.collection.endpoints." + source, () -> base() + "/" + source);
         }
         registry.add("research.collection.page-size", () -> 1);
@@ -60,6 +69,7 @@ class IdentityCollectionIntegrationTest {
         omimKey = "";
         CALLS.clear();
         MODEL_REQUESTS.clear();
+        structureAnalyzed = new CountDownLatch(1);
         properties.setMaxPages(2);
         properties.setTimeout(Duration.ofSeconds(2));
         properties.setGwasTimeout(Duration.ofSeconds(2));
@@ -68,6 +78,53 @@ class IdentityCollectionIntegrationTest {
         properties.setOmimApiKey("");
     }
     @AfterAll static void stop() { SERVER.stop(0); THREADS.shutdownNow(); }
+
+    @Test void orchestratesBothRealBranchesAfterOneGateAndPersistsMergedEvidence() throws Exception {
+        mode = "workflow";
+        ConcurrentMap<String, TaskRepository.StoredTask> snapshots = new ConcurrentHashMap<>();
+        ConcurrentMap<String, CollectionResult> results = new ConcurrentHashMap<>();
+        TaskRepository repository = new TaskRepository() {
+            public boolean create(ResearchTask task) { return snapshots.putIfAbsent(task.taskId(), new StoredTask(task, 1)) == null; }
+            public Optional<StoredTask> findById(String id) { return Optional.ofNullable(snapshots.get(id)); }
+            public Optional<CollectionResult> findResultById(String id) { return Optional.ofNullable(results.get(id)); }
+            public synchronized UpdateResult compareAndSet(ResearchTask task, long version, CollectionResult result) {
+                StoredTask previous = snapshots.get(task.taskId());
+                if (previous == null) return UpdateResult.NOT_FOUND;
+                if (previous.version() != version) return UpdateResult.VERSION_CONFLICT;
+                snapshots.put(task.taskId(), new StoredTask(task, version + 1));
+                if (result != null) results.put(task.taskId(), result);
+                return UpdateResult.UPDATED;
+            }
+        };
+        TaskService tasks = new TaskService(repository);
+        ExecutorService workflow = new com.targetsearch.config.CollectionConfiguration().workflowExecutor(2, 8);
+        ResearchOrchestrator orchestrator = new ResearchOrchestrator(tasks, identityService, structureService, structureAgent, workflow);
+        try {
+            var submission = orchestrator.submit("MRGPRX2");
+            CollectionResult result = submission.result().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            assertEquals(TaskStatus.PARTIAL, tasks.getTask(submission.taskId()).status());
+            assertEquals("COMPLETED", result.analysis().status());
+            assertEquals(6, result.analysis().sections().size());
+            assertEquals(List.of("1.1", "1.2", "1.3", "3.1", "3.2", "3.3"),
+                    result.analysis().sections().stream().map(CollectionResult.SectionAnalysis::id).toList());
+            assertEquals(11, result.sources().size());
+            assertEquals(11, result.sources().stream().map(CollectionResult.SourceResult::source).distinct().count());
+            assertEquals(1, calls("hgnc"));
+            assertEquals(1, calls("uniprot"));
+            assertEquals(1, calls("rcsb"));
+            assertEquals(4, calls("pdbe"));
+            assertEquals(4, calls("chat"));
+            assertEquals(0, structureAnalyzed.getCount(), "结构分析完成后，ClinVar替身才允许返回，验证真实链路并行");
+            assertTrue(result.analysis().answer().contains("[pdbe:1]"));
+            assertTrue(result.analysis().answer().contains("[identity:verified]"));
+            CollectionResult restored = JSON.readValue(JSON.writeValueAsString(tasks.getTaskResult(submission.taskId()).orElseThrow()), CollectionResult.class);
+            assertEquals(result.analysis().answer(), restored.analysis().answer());
+            assertEquals(11, restored.sources().size());
+        } finally {
+            structureAnalyzed.countDown(); orchestrator.shutdown(); workflow.shutdownNow();
+            assertTrue(workflow.awaitTermination(3, TimeUnit.SECONDS));
+        }
+    }
 
     @Test void separatesIdentityGateAndReusesItWithoutRepeatedIdentityRequests() {
         var resolved = identityService.resolveIdentity("MRGPRX2", () -> false);
@@ -439,7 +496,8 @@ class IdentityCollectionIntegrationTest {
                 String section = JSON.readTree(user.substring(user.indexOf("<collection_evidence>") + "<collection_evidence>".length(),
                         user.indexOf("</collection_evidence>")).strip()).path("sectionId").asText();
                 MODEL_REQUESTS.put(section, request);
-                assertTrue(calls("ensembl") > 0 && calls("interpro") > 0 && calls("gwas") > 0 && calls("clinvar") > 0
+                if ("3.2".equals(section)) assertTrue(calls("rcsb") > 0 && calls("pdbe") == 4);
+                else assertTrue(calls("ensembl") > 0 && calls("interpro") > 0 && calls("gwas") > 0 && calls("clinvar") > 0
                                 && ("source-errors".equals(mode) || calls("genetic-evidence") > 0),
                         "Model must run after official collection");
                 if ("model-error".equals(mode) || "partial-model-error".equals(mode) && "1.2".equals(section)) { status = 503; body = "private-model-error"; }
@@ -459,6 +517,7 @@ class IdentityCollectionIntegrationTest {
                     if ("grouped-reference".equals(mode)) answer = "分析正文保留两个来源[identity:verified, " + localEvidence + "]。";
                     if ("fullwidth-reference".equals(mode)) answer = "分析正文保留两个来源【identity：verified、" + localEvidence.replace(':', '：') + "】。";
                     if ("spaced-reference".equals(mode)) answer = "分析正文保留两个来源[ identity : verified ][ " + localEvidence.replace(":", " : ") + " ]。";
+                    if ("3.2".equals(section)) { answer = "本次结构证据保留实验方法与配体线索[pdbe:1]。"; structureAnalyzed.countDown(); }
                     String finish = "truncated-answer".equals(mode) ? "length" : "stop";
                     body = JSON.writeValueAsString(Map.of("id", "analysis-completion", "object", "chat.completion", "created", 1,
                             "model", "test-model", "choices", List.of(Map.of("index", 0, "message", Map.of("role", "assistant", "content", answer), "finish_reason", finish))));
@@ -513,10 +572,28 @@ class IdentityCollectionIntegrationTest {
                 else body = "{\"_embedded\":{\"associations\":[{\"association_id\":1,\"mapped_genes\":[\"MRGPRX2\"],\"p_value\":0.000001}]},\"page\":{\"totalElements\":2,\"totalPages\":2}}";
             }
             case "clinvar" -> {
+                if ("workflow".equals(mode)) {
+                    try { assertTrue(structureAnalyzed.await(1500, TimeUnit.MILLISECONDS), "结构分支不应等待第一步结束"); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                }
                 if ("no-hits".equals(mode)) body = "{\"esearchresult\":{\"count\":\"0\",\"idlist\":[],\"errorlist\":{\"phrasesnotfound\":[\"MRGPRX2\"],\"fieldsnotfound\":[]}}}";
                 else if ("bad-clinvar-field".equals(mode)) body = "{\"esearchresult\":{\"count\":\"0\",\"idlist\":[],\"errorlist\":{\"fieldsnotfound\":[\"bad-field\"]}}}";
                 else if (path.endsWith("esearch.fcgi")) body = "{\"esearchresult\":{\"count\":\"2\",\"idlist\":[\"" + (query.contains("retstart=1") ? "102" : "101") + "\"]}}";
                 else body = "{\"result\":{\"101\":{\"uid\":\"101\",\"genes\":[{\"symbol\":\"MRGPRX2\"}]},\"102\":{\"uid\":\"102\",\"genes\":[{\"symbol\":\"MRGPRX2\"}]}}}";
+            }
+            case "rcsb" -> body = "{\"result_type\":\"entry\",\"total_count\":1,\"result_set\":[{\"identifier\":\"7VV6\"}]}";
+            case "pdbe" -> {
+                String part = path.split("/")[2];
+                var response = JSON.createObjectNode();
+                var rows = response.putArray("7vv6");
+                switch (part) {
+                    case "summary" -> rows.addObject().put("title", "Local structure fixture").putArray("experimental_method").add("Electron Microscopy");
+                    case "experiment" -> rows.addObject().put("resolution", 3.3);
+                    case "ligand_monomers" -> rows.addObject().put("chem_comp_id", "6IB");
+                    case "publications" -> rows.addObject().put("doi", "fixture-doi");
+                    default -> throw new IOException("Unexpected structure fixture path");
+                }
+                body = response.toString();
             }
             case "omim" -> {
                 omimKey = exchange.getRequestHeaders().getFirst("apiKey");

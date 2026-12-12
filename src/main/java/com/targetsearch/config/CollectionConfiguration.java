@@ -26,8 +26,8 @@ public class CollectionConfiguration {
     }
 
     /**
-     * 当前第一步仍是同步聚合流程，由独立池驱动，不能放进其子任务使用的采集池。
-     * 同时运行的顶层任务与排队数量均有界；后续再细化为非阻塞DAG编排。
+     * 执行身份门槛与第一、三步的同步协调，不能放进其子任务使用的采集/模型池。
+     * 编排器用完成回调衔接分支，不在本池等待本池子任务；工作线程和队列均有界。
      */
     @Bean(destroyMethod = "shutdownNow")
     public ExecutorService workflowExecutor(

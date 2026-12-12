@@ -135,6 +135,15 @@ input::placeholder { color: #9caaa9; font-weight: 400; letter-spacing: 0; }
 .report-heading h3 > span { display: block; margin-top: 6px; color: #708b79; font-size: 14px; font-weight: 450; letter-spacing: 0; }
 .report-disclosure { color: #91a297; font-size: 11px; line-height: 1.8; margin: 16px 0 24px; padding-bottom: 17px; border-bottom: 1px solid #edf1ee; }
 .report-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 2; font-size: 14px; color: #405b4e; }
+.report-table-scroll { max-width: 100%; overflow-x: auto; margin: 16px 0; border: 1px solid #dce8df; border-radius: 6px; white-space: normal; }
+.report-table-scroll:focus-visible { outline: 2px solid #71b49b; outline-offset: 3px; }
+.report-table { width: 100%; min-width: 800px; border-collapse: collapse; font-size: 13px; line-height: 1.65; }
+.report-table th, .report-table td { padding: 12px 14px; border-bottom: 1px solid #e5ede7; border-right: 1px solid #e5ede7; vertical-align: top; }
+.report-table th { background: #f1f7f3; color: #294c3c; font-weight: 600; }
+.report-table th:last-child, .report-table td:last-child { border-right: 0; }
+.report-table tbody tr:last-child td { border-bottom: 0; }
+.report-table tbody tr:nth-child(even) { background: #fafcfb; }
+.report-table tbody tr:hover { background: #f1f7f3; }
 .report-citation { color: #216c50; font-size: .85em; font-weight: 600; vertical-align: super; line-height: 1; text-decoration: none; margin-inline: 2px; white-space: nowrap; }
 a.report-citation:hover, a.report-citation:focus-visible { text-decoration: underline; }
 .report-citation:focus-visible { outline: 2px solid #71b49b; outline-offset: 3px; border-radius: 2px; }

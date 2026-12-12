@@ -56,7 +56,8 @@ export function useWorkflow() {
       if (current !== generation) return
       task.value = response.task; result.value = response.result
       if (response.task.status === 'CANCELLED') status.value = 'stopped'
-      else if (response.completed) status.value = response.task.nodes.find(node => node.nodeId === 'identity')?.status === 'PARTIAL' ? 'partial' : 'completed'
+      else if (response.task.status === 'PARTIAL' && response.result?.identity) status.value = 'partial'
+      else if (response.completed && response.task.status === 'COMPLETED') status.value = 'completed'
       else status.value = 'failed'
       if (status.value === 'failed') error.value = response.result?.analysis?.message || response.task.message || '任务执行失败。'
       log('本次执行结束', response.task.message)

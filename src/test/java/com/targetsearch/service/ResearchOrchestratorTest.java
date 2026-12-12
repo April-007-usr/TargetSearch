@@ -1,15 +1,19 @@
 package com.targetsearch.service;
 
+import com.targetsearch.agents.StructureAgent;
 import com.targetsearch.config.CollectionConfiguration;
 import com.targetsearch.model.collection.CollectionResult;
 import com.targetsearch.model.collection.CollectionResult.*;
 import com.targetsearch.task.*;
 import com.targetsearch.task.TaskRepository.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.*;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -20,171 +24,342 @@ class ResearchOrchestratorTest {
     private final ConcurrentMap<String, StoredTask> stored = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, CollectionResult> results = new ConcurrentHashMap<>();
     private final TaskRepository repository = new TaskRepository() {
-        public boolean create(ResearchTask task) {
-            return stored.putIfAbsent(task.taskId(), new StoredTask(task, 1)) == null;
-        }
+        public boolean create(ResearchTask task) { return stored.putIfAbsent(task.taskId(), new StoredTask(task, 1)) == null; }
         public Optional<StoredTask> findById(String id) { return Optional.ofNullable(stored.get(id)); }
         public Optional<CollectionResult> findResultById(String id) { return Optional.ofNullable(results.get(id)); }
         public UpdateResult compareAndSet(ResearchTask task, long version, CollectionResult result) {
             StoredTask current = stored.get(task.taskId());
             if (current == null) return UpdateResult.NOT_FOUND;
-            if (current.version() != version) return UpdateResult.VERSION_CONFLICT;
-            if (!stored.replace(task.taskId(), current, new StoredTask(task, version + 1))) return UpdateResult.VERSION_CONFLICT;
+            if (current.version() != version || !stored.replace(task.taskId(), current, new StoredTask(task, version + 1))) return UpdateResult.VERSION_CONFLICT;
             if (result != null) results.put(task.taskId(), result);
             return UpdateResult.UPDATED;
         }
     };
+    private final JsonMapper json = JsonMapper.builder().build();
     private final TaskService tasks = new TaskService(repository);
     private final IdentityCollectionService identity = mock(IdentityCollectionService.class);
+    private final StructureService structure = mock(StructureService.class);
+    private final StructureAgent agent = mock(StructureAgent.class);
     private final CollectionConfiguration configuration = new CollectionConfiguration();
-    private final ExecutorService workflow = configuration.workflowExecutor(1, 1);
-    private final ExecutorService source = configuration.collectionExecutor(1, 2);
-    private final ExecutorService llm = configuration.llmExecutor(1, 2);
-    private final ResearchOrchestrator orchestrator = new ResearchOrchestrator(tasks, identity, workflow);
+    private ExecutorService workflow = configuration.workflowExecutor(2, 16);
+    private final ExecutorService source = configuration.collectionExecutor(1, 2), llm = configuration.llmExecutor(1, 2);
+    private ResearchOrchestrator orchestrator;
+    private final Identity verified = new Identity("MRGPRX2", "HGNC:17983", "ENSG00000183695", "Q96LB1", 9606,
+            "Homo sapiens", true, List.of());
+    private TargetIdentityResolver.Resolved resolved;
+
+    @BeforeEach void setup() {
+        resolved = new TargetIdentityResolver.Resolved(verified, List.of(source("hgnc"), source("uniprot")), "");
+        when(identity.resolveIdentity(anyString(), any())).thenReturn(resolved);
+        when(identity.collectAfterIdentity(anyString(), anyString(), same(resolved), any())).thenAnswer(call -> first(call.getArgument(1), true));
+        when(structure.collectAfterIdentity(anyString(), anyString(), same(resolved), any())).thenAnswer(call -> third(call.getArgument(1)));
+        when(agent.analyze(any(CollectionResult.class), any())).thenReturn(analysis("structure", true));
+        orchestrator = new ResearchOrchestrator(tasks, identity, structure, agent, workflow);
+    }
 
     @AfterEach void stop() throws Exception {
-        orchestrator.shutdown();
-        workflow.shutdownNow();
-        source.shutdownNow();
-        llm.shutdownNow();
+        orchestrator.shutdown(); workflow.shutdownNow(); source.shutdownNow(); llm.shutdownNow();
         assertTrue(workflow.awaitTermination(5, TimeUnit.SECONDS));
         assertTrue(source.awaitTermination(5, TimeUnit.SECONDS));
         assertTrue(llm.awaitTermination(5, TimeUnit.SECONDS));
     }
 
-    @Test void returnsImmediatelyAndRunsParentAndChildrenInSeparatePools() throws Exception {
-        CountDownLatch release = blockWorker();
-        AtomicReference<String> parentName = new AtomicReference<>();
-        AtomicReference<String> sourceName = new AtomicReference<>();
-        AtomicReference<String> llmName = new AtomicReference<>();
-        when(identity.collect(anyString(), anyString(), any())).thenAnswer(call -> {
-            parentName.set(Thread.currentThread().getName());
-            sourceName.set(source.submit(() -> Thread.currentThread().getName()).get(3, TimeUnit.SECONDS));
-            llmName.set(llm.submit(() -> Thread.currentThread().getName()).get(3, TimeUnit.SECONDS));
-            return result(call.getArgument(1), true);
+    @Test void branchesOverlapAfterOneSharedGateAndStructureCanFinishFirst() throws Exception {
+        CountDownLatch both = new CountDownLatch(2), releaseFirst = new CountDownLatch(1);
+        AtomicReference<String> parent = new AtomicReference<>(), child = new AtomicReference<>(), model = new AtomicReference<>();
+        when(identity.collectAfterIdentity(anyString(), anyString(), same(resolved), any())).thenAnswer(call -> {
+            parent.set(Thread.currentThread().getName());
+            child.set(source.submit(() -> Thread.currentThread().getName()).get(3, TimeUnit.SECONDS));
+            model.set(llm.submit(() -> Thread.currentThread().getName()).get(3, TimeUnit.SECONDS));
+            both.countDown(); assertTrue(both.await(3, TimeUnit.SECONDS));
+            assertTrue(releaseFirst.await(3, TimeUnit.SECONDS));
+            return first(call.getArgument(1), true);
+        });
+        when(structure.collectAfterIdentity(anyString(), anyString(), same(resolved), any())).thenAnswer(call -> {
+            both.countDown(); assertTrue(both.await(3, TimeUnit.SECONDS)); return third(call.getArgument(1));
         });
         ResearchOrchestrator.Submission submission = orchestrator.submit("MRGPRX2");
-        assertEquals(TaskStatus.QUEUED, tasks.getTask(submission.taskId()).status());
-        assertFalse(submission.result().toCompletableFuture().isDone());
-        release.countDown();
-        CollectionResult result = submission.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-        assertEquals(submission.taskId(), result.requestId());
-        assertEquals(result, tasks.getTaskResult(submission.taskId()).orElseThrow());
-        assertTrue(parentName.get().startsWith("research-workflow-"));
-        assertTrue(sourceName.get().startsWith("research-source-"));
-        assertTrue(llmName.get().startsWith("research-llm-"));
-        ResearchTask task = tasks.getTask(submission.taskId());
-        assertEquals(TaskStatus.PARTIAL, task.status());
-        assertEquals(NodeStatus.COMPLETED, task.nodes().get(0).status());
-        assertTrue(task.nodes().stream().skip(1).allMatch(n -> n.status() == NodeStatus.SKIPPED));
-    }
-
-    @Test void keepsPartialCollectionAndModelFailureVisible() throws Exception {
-        when(identity.collect(anyString(), anyString(), any())).thenAnswer(call -> result(call.getArgument(1), false));
-        ResearchOrchestrator.Submission submission = orchestrator.submit("MRGPRX2");
-        CollectionResult result = submission.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-        assertEquals("FAILED", result.analysis().status());
+        try {
+            assertTrue(both.await(3, TimeUnit.SECONDS));
+            await(() -> node(submission.taskId(), "structure") == NodeStatus.COMPLETED);
+            assertEquals(NodeStatus.RUNNING, node(submission.taskId(), "identity"));
+            assertFalse(submission.result().toCompletableFuture().isDone());
+        } finally { releaseFirst.countDown(); }
+        CollectionResult result = value(submission);
         assertEquals(TaskStatus.PARTIAL, tasks.getTask(submission.taskId()).status());
-        assertEquals(NodeStatus.PARTIAL, tasks.getTask(submission.taskId()).nodes().get(0).status());
+        assertEquals(result, tasks.getTaskResult(submission.taskId()).orElseThrow());
+        assertEquals("COLLECTED", result.status());
+        assertEquals("COMPLETED", result.analysis().status());
+        assertTrue(result.analysis().answer().contains("第一步正文"));
+        assertTrue(result.analysis().answer().contains("结构清单"));
+        assertEquals(List.of("1.1", "3.1", "3.2"), result.analysis().sections().stream().map(SectionAnalysis::id).toList());
+        assertEquals(List.of("hgnc", "uniprot", "ensembl", "rcsb", "pdbe"), result.sources().stream().map(SourceResult::source).toList());
+        assertEquals(2, result.analysis().inputCoverage().size());
+        assertTrue(result.analysis().interpretationGuide().has("identity_rules"));
+        assertTrue(result.analysis().interpretationGuide().has("structure_rules"));
+        verify(identity).resolveIdentity(eq("MRGPRX2"), any());
+        verify(identity, never()).collect(anyString(), anyString(), any());
+        verify(structure).collectAfterIdentity(eq("MRGPRX2"), eq(submission.taskId()), same(resolved), any());
+        assertTrue(parent.get().startsWith("research-workflow-"));
+        assertTrue(child.get().startsWith("research-source-"));
+        assertTrue(model.get().startsWith("research-llm-"));
+        assertTrue(tasks.getTask(submission.taskId()).nodes().stream().filter(n -> !Set.of("identity", "structure").contains(n.nodeId()))
+                .allMatch(n -> n.status() == NodeStatus.SKIPPED));
     }
 
-    @Test void identityFailureStopsLaterStepsButReturnsDiagnosticResult() throws Exception {
-        when(identity.collect(anyString(), anyString(), any())).thenAnswer(call -> new CollectionResult(
-                call.getArgument(1), "UNKNOWN", "IDENTITY_UNRESOLVED", null, 1, "身份不明确", List.of(), List.of(), null));
-        ResearchOrchestrator.Submission submission = orchestrator.submit("UNKNOWN");
-        assertNull(submission.result().toCompletableFuture().get(5, TimeUnit.SECONDS).identity());
-        ResearchTask task = tasks.getTask(submission.taskId());
-        assertEquals(TaskStatus.FAILED, task.status());
-        assertEquals(NodeStatus.FAILED, task.nodes().get(0).status());
-        assertTrue(task.nodes().stream().skip(1).allMatch(n -> n.status() == NodeStatus.SKIPPED));
+    @Test void oneWorkflowWorkerDoesNotWaitOnItsOwnQueuedBranches() throws Exception {
+        replaceWorkflow(configuration.workflowExecutor(1, 2));
+        var submission = orchestrator.submit("MRGPRX2");
+        assertEquals("COMPLETED", value(submission).analysis().status());
+        assertEquals(NodeStatus.COMPLETED, node(submission.taskId(), "structure"));
     }
 
-    @Test void unexpectedExceptionEndsTaskWithoutLeakingExceptionTextIntoSnapshot() throws Exception {
-        when(identity.collect(anyString(), anyString(), any())).thenThrow(new IllegalStateException("private details"));
-        ResearchOrchestrator.Submission submission = orchestrator.submit("MRGPRX2");
+    @Test void twoConcurrentTasksDoNotDeadlockTheirParentWorkers() throws Exception {
+        CountDownLatch gates = new CountDownLatch(2);
+        when(identity.resolveIdentity(anyString(), any())).thenAnswer(call -> {
+            gates.countDown(); assertTrue(gates.await(3, TimeUnit.SECONDS)); return resolved;
+        });
+        var one = orchestrator.submit("MRGPRX2"); var two = orchestrator.submit("MRGPRX2");
+        assertEquals("COMPLETED", value(one).analysis().status());
+        assertEquals("COMPLETED", value(two).analysis().status());
+        assertNotEquals(one.taskId(), two.taskId());
+        verify(identity, times(2)).resolveIdentity(anyString(), any());
+    }
+
+    @Test void unresolvedGateStopsBothBranchesAndPreservesDiagnostics() throws Exception {
+        when(identity.resolveIdentity(anyString(), any())).thenReturn(new TargetIdentityResolver.Resolved(null, resolved.sources(), "身份不明确"));
+        var submission = orchestrator.submit("UNKNOWN");
+        assertNull(value(submission).identity());
+        assertEquals(TaskStatus.FAILED, tasks.getTask(submission.taskId()).status());
+        assertEquals(NodeStatus.FAILED, node(submission.taskId(), "identity"));
+        assertEquals(NodeStatus.SKIPPED, node(submission.taskId(), "structure"));
+        verifyNoInteractions(structure, agent);
+        verify(identity, never()).collectAfterIdentity(anyString(), anyString(), any(), any());
+    }
+
+    @Test void gateExceptionEndsTaskWithoutExposingInternalText() throws Exception {
+        when(identity.resolveIdentity(anyString(), any())).thenThrow(new IllegalStateException("private details"));
+        var submission = orchestrator.submit("MRGPRX2");
         assertInstanceOf(IllegalStateException.class, failure(submission));
-        ResearchTask task = tasks.getTask(submission.taskId());
-        assertEquals(TaskStatus.FAILED, task.status());
-        assertEquals(NodeStatus.FAILED, task.nodes().get(0).status());
-        assertFalse(task.nodes().get(0).errorMessage().contains("private details"));
+        assertEquals(TaskStatus.FAILED, tasks.getTask(submission.taskId()).status());
+        assertEquals(NodeStatus.FAILED, node(submission.taskId(), "identity"));
+        assertFalse(tasks.getTask(submission.taskId()).toString().contains("private details"));
+        verifyNoInteractions(structure, agent);
     }
 
-    @Test void saturatedPoolFailsSubmissionInsteadOfRunningOnCaller() throws Exception {
+    @Test void firstBranchExceptionDoesNotDiscardStructureResult() throws Exception {
+        when(identity.collectAfterIdentity(anyString(), anyString(), any(), any())).thenThrow(new IllegalStateException("secret"));
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertEquals(NodeStatus.FAILED, node(submission.taskId(), "identity"));
+        assertEquals(NodeStatus.COMPLETED, node(submission.taskId(), "structure"));
+        assertEquals(TaskStatus.PARTIAL, tasks.getTask(submission.taskId()).status());
+        assertTrue(result.analysis().answer().contains("结构清单"));
+        assertTrue(result.sources().stream().anyMatch(s -> s.source().equals("pdbe")));
+        assertFalse(result.toString().contains("secret"));
+    }
+
+    @Test void structureCollectionExceptionDoesNotDiscardFirstChapter() throws Exception {
+        when(structure.collectAfterIdentity(anyString(), anyString(), any(), any())).thenThrow(new IllegalStateException("secret"));
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertEquals(NodeStatus.COMPLETED, node(submission.taskId(), "identity"));
+        assertEquals(NodeStatus.FAILED, node(submission.taskId(), "structure"));
+        assertTrue(result.analysis().answer().contains("第一步正文"));
+        assertEquals("FAILED", result.analysis().status());
+        verifyNoInteractions(agent);
+        assertFalse(result.toString().contains("secret"));
+    }
+
+    @Test void structureAgentExceptionKeepsCollectedRawData() throws Exception {
+        when(agent.analyze(any(CollectionResult.class), any())).thenThrow(new IllegalStateException("secret"));
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertEquals(NodeStatus.PARTIAL, node(submission.taskId(), "structure"));
+        assertTrue(result.sources().stream().anyMatch(s -> s.source().equals("pdbe")));
+        assertFalse(result.toString().contains("secret"));
+    }
+
+    @Test void persistsAgentToolEvidenceAndPropagatesIncompleteToolCalls() throws Exception {
+        SourceResult tool = new SourceResult("structure-tools", SourceStatus.FAILED, false, 1,
+                List.of(json.createObjectNode().put("evidenceId", "structure-tools:1").put("status", "FAILED")),
+                json.createObjectNode(), List.of(), List.of("工具调用失败"));
+        Analysis base = analysis("structure", true);
+        when(agent.analyze(any(CollectionResult.class), any())).thenReturn(new Analysis(base.status(), base.answer(), base.elapsedMs(),
+                base.message(), base.inputCoverage(), base.sections(), base.interpretationGuide(), List.of(tool)));
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertTrue(result.sources().contains(tool));
+        assertEquals(List.of(tool), result.analysis().toolSources());
+        assertEquals(NodeStatus.PARTIAL, node(submission.taskId(), "structure"));
+        assertEquals("PARTIAL", result.status());
+        CollectionResult restored = json.readValue(json.writeValueAsString(tasks.getTaskResult(submission.taskId()).orElseThrow()), CollectionResult.class);
+        assertEquals("structure-tools", restored.analysis().toolSources().get(0).source());
+    }
+
+    @Test void partialCollectionAndFailedAnalysisAreNotMarkedCompleted() throws Exception {
+        when(identity.collectAfterIdentity(anyString(), anyString(), any(), any())).thenAnswer(call -> first(call.getArgument(1), false));
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertEquals("PARTIAL", result.status());
+        assertEquals("FAILED", result.analysis().status());
+        assertEquals(NodeStatus.PARTIAL, node(submission.taskId(), "identity"));
+        assertEquals(NodeStatus.COMPLETED, node(submission.taskId(), "structure"));
+    }
+
+    @Test void timedOutStructureAnalysisKeepsDeterministicTableAndOtherChapter() throws Exception {
+        when(agent.analyze(any(CollectionResult.class), any())).thenReturn(new Analysis("TIMED_OUT", "结构清单[pdbe:1]", 1,
+                "模型超时", List.of(), List.of(new SectionAnalysis("3.2", "结构分析", "TIMED_OUT", "", 1, "模型超时", List.of())), null));
+        var submission = orchestrator.submit("MRGPRX2");
+        Analysis result = value(submission).analysis();
+        assertEquals("TIMED_OUT", result.status());
+        assertTrue(result.answer().contains("结构清单"));
+        assertTrue(result.answer().contains("第一步正文"));
+        assertEquals(NodeStatus.PARTIAL, node(submission.taskId(), "structure"));
+    }
+
+    @Test void bothBranchesFailWithDiagnosticResultAndFailedTask() throws Exception {
+        when(identity.collectAfterIdentity(anyString(), anyString(), any(), any())).thenThrow(new IllegalStateException());
+        when(structure.collectAfterIdentity(anyString(), anyString(), any(), any())).thenThrow(new IllegalStateException());
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertEquals(TaskStatus.FAILED, tasks.getTask(submission.taskId()).status());
+        assertEquals(resolved.sources(), result.sources());
+        assertEquals("FAILED", result.analysis().status());
+        assertEquals(result, tasks.getTaskResult(submission.taskId()).orElseThrow());
+    }
+
+    @ParameterizedTest @ValueSource(ints = {2, 3})
+    void rejectedBranchIsRecordedWithoutRetryAndSiblingStillRuns(int rejectedSubmission) throws Exception {
+        AtomicInteger count = new AtomicInteger();
+        replaceWorkflow(new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4)) {
+            @Override public void execute(Runnable work) {
+                if (count.incrementAndGet() == rejectedSubmission) throw new RejectedExecutionException();
+                super.execute(work);
+            }
+        });
+        var submission = orchestrator.submit("MRGPRX2");
+        CollectionResult result = value(submission);
+        assertEquals(NodeStatus.FAILED, node(submission.taskId(), rejectedSubmission == 2 ? "identity" : "structure"));
+        assertEquals(NodeStatus.COMPLETED, node(submission.taskId(), rejectedSubmission == 2 ? "structure" : "identity"));
+        assertEquals(TaskStatus.PARTIAL, tasks.getTask(submission.taskId()).status());
+        assertEquals("FAILED", result.analysis().status());
+    }
+
+    @Test void saturatedRootSubmissionFailsWithoutRunningOnCaller() throws Exception {
+        replaceWorkflow(configuration.workflowExecutor(1, 1));
         CountDownLatch release = blockWorker();
-        ResearchOrchestrator.Submission queued = orchestrator.submit("MRGPRX2");
-        ResearchOrchestrator.Submission rejected = orchestrator.submit("BRCA1");
+        var queued = orchestrator.submit("MRGPRX2"); var rejected = orchestrator.submit("BRCA1");
         assertInstanceOf(RejectedExecutionException.class, failure(rejected));
         assertEquals(TaskStatus.FAILED, tasks.getTask(rejected.taskId()).status());
-        verifyNoInteractions(identity);
-        orchestrator.cancelTask(queued.taskId());
-        release.countDown();
+        verify(identity, never()).resolveIdentity(anyString(), any());
+        orchestrator.cancelTask(queued.taskId()); release.countDown();
     }
 
-    @Test void queuedCancellationPreventsCollection() throws Exception {
+    @Test void queuedCancellationPreventsGateAndBranches() throws Exception {
+        replaceWorkflow(configuration.workflowExecutor(1, 2));
         CountDownLatch release = blockWorker();
-        ResearchOrchestrator.Submission submission = orchestrator.submit("MRGPRX2");
+        var submission = orchestrator.submit("MRGPRX2");
         orchestrator.cancelTask(submission.taskId());
         assertInstanceOf(CancellationException.class, failure(submission));
-        release.countDown();
-        workflow.submit(() -> {}).get(5, TimeUnit.SECONDS);
-        assertEquals(TaskStatus.CANCELLED, tasks.getTask(submission.taskId()).status());
-        verifyNoInteractions(identity);
+        release.countDown(); workflow.submit(() -> {}).get(3, TimeUnit.SECONDS);
+        verify(identity, never()).resolveIdentity(anyString(), any());
+        verifyNoInteractions(structure, agent);
     }
 
-    @Test void runningCancellationIsObservedAndLateResultsAreRejected() throws Exception {
-        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-        when(identity.collect(anyString(), anyString(), any())).thenAnswer(call -> {
-            BooleanSupplier cancelled = call.getArgument(2);
-            entered.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS));
-            assertTrue(cancelled.getAsBoolean());
-            return result(call.getArgument(1), true);
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void cancellingOrStoppingBothRunningBranchesRejectsTheirLateResults(boolean shutdown) throws Exception {
+        CountDownLatch both = new CountDownLatch(2), release = new CountDownLatch(1), exited = new CountDownLatch(2);
+        when(identity.collectAfterIdentity(anyString(), anyString(), any(), any())).thenAnswer(call -> {
+            both.countDown(); uninterruptible(release);
+            assertTrue(((BooleanSupplier) call.getArgument(3)).getAsBoolean()); exited.countDown(); return first(call.getArgument(1), true);
         });
-        ResearchOrchestrator.Submission submission = orchestrator.submit("MRGPRX2");
-        assertTrue(entered.await(5, TimeUnit.SECONDS));
-        orchestrator.cancelTask(submission.taskId());
-        assertInstanceOf(CancellationException.class, failure(submission));
-        release.countDown();
-        workflow.submit(() -> {}).get(5, TimeUnit.SECONDS);
-        ResearchTask task = tasks.getTask(submission.taskId());
-        assertEquals(TaskStatus.CANCELLED, task.status());
-        assertEquals(NodeStatus.CANCELLED, task.nodes().get(0).status());
+        when(structure.collectAfterIdentity(anyString(), anyString(), any(), any())).thenAnswer(call -> {
+            both.countDown(); uninterruptible(release); exited.countDown(); return third(call.getArgument(1));
+        });
+        var submission = orchestrator.submit("MRGPRX2");
+        try {
+            assertTrue(both.await(3, TimeUnit.SECONDS));
+            if (shutdown) orchestrator.shutdown(); else orchestrator.cancelTask(submission.taskId());
+            assertInstanceOf(CancellationException.class, failure(submission));
+        } finally { release.countDown(); }
+        assertTrue(exited.await(3, TimeUnit.SECONDS));
+        assertEquals(shutdown ? TaskStatus.INTERRUPTED : TaskStatus.CANCELLED, tasks.getTask(submission.taskId()).status());
+        assertEquals(shutdown ? NodeStatus.INTERRUPTED : NodeStatus.CANCELLED, node(submission.taskId(), "identity"));
+        assertEquals(shutdown ? NodeStatus.INTERRUPTED : NodeStatus.CANCELLED, node(submission.taskId(), "structure"));
+        assertTrue(tasks.getTaskResult(submission.taskId()).isEmpty());
+        verifyNoInteractions(agent);
     }
 
-    @Test void shutdownEndsQueuedTasksAndStopsAcceptingNewTasks() throws Exception {
-        CountDownLatch release = blockWorker();
-        ResearchOrchestrator.Submission submission = orchestrator.submit("MRGPRX2");
+    @Test void shutdownEndsQueuedTasksAndStopsAdmission() throws Exception {
+        replaceWorkflow(configuration.workflowExecutor(1, 2));
+        CountDownLatch release = blockWorker(); var submission = orchestrator.submit("MRGPRX2");
         orchestrator.shutdown();
         assertInstanceOf(CancellationException.class, failure(submission));
         assertEquals(TaskStatus.INTERRUPTED, tasks.getTask(submission.taskId()).status());
-        int count = stored.size();
         assertThrows(RejectedExecutionException.class, () -> orchestrator.submit("BRCA1"));
-        assertEquals(count, stored.size());
         release.countDown();
     }
 
+    @Test void cancellationDuringGatePreventsBothContinuations() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1), exited = new CountDownLatch(1);
+        when(identity.resolveIdentity(anyString(), any())).thenAnswer(call -> {
+            entered.countDown(); uninterruptible(release); exited.countDown(); return resolved;
+        });
+        var submission = orchestrator.submit("MRGPRX2");
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            orchestrator.cancelTask(submission.taskId());
+            assertInstanceOf(CancellationException.class, failure(submission));
+        } finally { release.countDown(); }
+        assertTrue(exited.await(3, TimeUnit.SECONDS));
+        verifyNoInteractions(structure, agent);
+        verify(identity, never()).collectAfterIdentity(anyString(), anyString(), any(), any());
+        assertEquals(TaskStatus.CANCELLED, tasks.getTask(submission.taskId()).status());
+    }
+
+    private void replaceWorkflow(ExecutorService replacement) throws Exception {
+        orchestrator.shutdown(); workflow.shutdownNow(); assertTrue(workflow.awaitTermination(3, TimeUnit.SECONDS));
+        workflow = replacement; orchestrator = new ResearchOrchestrator(tasks, identity, structure, agent, workflow);
+    }
     private CountDownLatch blockWorker() throws Exception {
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-        workflow.execute(() -> {
-            entered.countDown();
-            try { release.await(5, TimeUnit.SECONDS); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        });
-        assertTrue(entered.await(5, TimeUnit.SECONDS));
-        return release;
+        workflow.execute(() -> { entered.countDown(); uninterruptible(release); });
+        assertTrue(entered.await(3, TimeUnit.SECONDS)); return release;
     }
-
-    private Throwable failure(ResearchOrchestrator.Submission submission) {
-        return assertThrows(ExecutionException.class,
-                () -> submission.result().toCompletableFuture().get(5, TimeUnit.SECONDS)).getCause();
+    private void uninterruptible(CountDownLatch latch) {
+        boolean interrupted = false;
+        while (true) {
+            try { if (!latch.await(4, TimeUnit.SECONDS)) throw new IllegalStateException("fixture timeout"); break; }
+            catch (InterruptedException ignored) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
     }
-
-    private CollectionResult result(String requestId, boolean complete) {
-        Identity resolved = new Identity("MRGPRX2", "HGNC:17983", "ENSG00000183695", "Q96LB1", 9606,
-                "Homo sapiens", true, List.of());
-        Analysis analysis = new Analysis(complete ? "COMPLETED" : "FAILED", complete ? "正文" : "", 1,
-                "分析状态", List.of(), List.of(), null);
-        return new CollectionResult(requestId, "MRGPRX2", complete ? "COLLECTED" : "PARTIAL", resolved,
-                1, "第一步执行结果", List.of(), List.of(), analysis);
+    private NodeStatus node(String taskId, String id) { return tasks.getTask(taskId).nodes().stream().filter(n -> n.nodeId().equals(id)).findFirst().orElseThrow().status(); }
+    private void await(BooleanSupplier condition) throws Exception {
+        for (int i = 0; i < 300; i++) { if (condition.getAsBoolean()) return; Thread.sleep(10); }
+        fail("状态未在限定时间内更新");
+    }
+    private CollectionResult value(ResearchOrchestrator.Submission submission) throws Exception { return submission.result().toCompletableFuture().get(5, TimeUnit.SECONDS); }
+    private Throwable failure(ResearchOrchestrator.Submission submission) { return assertThrows(ExecutionException.class, () -> value(submission)).getCause(); }
+    private SourceResult source(String name) { return new SourceResult(name, SourceStatus.SUCCESS, true, 1,
+            List.of(json.createObjectNode().put("identifier", "7VV6").put("pdbId", "7vv6")), json.createObjectNode(), List.of(), List.of()); }
+    private CollectionResult first(String id, boolean complete) {
+        List<SourceResult> sources = new ArrayList<>(resolved.sources()); sources.add(source("ensembl"));
+        return new CollectionResult(id, "MRGPRX2", complete ? "COLLECTED" : "PARTIAL", verified, 1, "第一步结果", sources, List.of(), analysis("identity", complete));
+    }
+    private CollectionResult third(String id) {
+        List<SourceResult> sources = new ArrayList<>(resolved.sources()); sources.add(source("rcsb")); sources.add(source("pdbe"));
+        return new CollectionResult(id, "MRGPRX2", "COLLECTED", verified, 1, "结构采集完成", sources, List.of(), null);
+    }
+    private Analysis analysis(String node, boolean complete) {
+        String answer = complete ? node.equals("identity") ? "第一步正文[uniprot:1]" : "结构清单[pdbe:1]" : "";
+        List<SectionAnalysis> sections = node.equals("identity")
+                ? List.of(new SectionAnalysis("1.1", "身份档案", complete ? "COMPLETED" : "FAILED", answer, 1, "说明", List.of()))
+                : List.of(new SectionAnalysis("3.1", "结构清单", "COMPLETED", answer, 1, "说明", List.of()),
+                        new SectionAnalysis("3.2", "结构分析", "COMPLETED", answer, 1, "说明", List.of()));
+        var guide = json.createObjectNode(); guide.putObject("rules").put("source", "https://example.org/" + node);
+        return new Analysis(complete ? "COMPLETED" : "FAILED", answer, 1, "分析状态",
+                List.of(new InputCoverage(node.equals("identity") ? "uniprot" : "pdbe", 1, 1, false, false, 1, false, null)), sections, guide);
     }
 }

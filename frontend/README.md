@@ -2,7 +2,7 @@
 
 输入靶点后点击“开始生成”，统一执行“身份核验 → 官方 API 采集 → DeepSeek 证据分析写作”，并显示执行状态及最终结果。
 
-当前后端仅接入第一步“靶点身份与可药性”。页面按后端节点状态展示排队、运行、部分完成和失败；第2–7步未接入，结束时标为跳过。整体任务为PARTIAL，不代表完成七步。来源部分失败时仍显示分析和缺口；模型失败时保留已采集数据。
+当前后端接入第一步“靶点身份与可药性”和第三步“PDB结构实查”。共享身份核验成功后，两分支并行执行，分别更新节点状态；第2、4、5、6、7步跳过。只要有分支结果可保留，整体任务为PARTIAL，不代表完成七步；两个分支均执行异常则为FAILED，仍保存身份与诊断。来源部分失败或模型失败时保留成功数据、章节与缺口。
 
 结果区提供执行结果、数据来源和执行记录三个视图，可导出分析正文或下载完整JSON。任务编号保存在sessionStorage，同一标签页刷新后恢复查询，不再次提交或调用模型。执行日志由本次查询观察到的状态生成，不是完整的持久事件日志。
 
@@ -18,7 +18,11 @@
 
 ## 当前入口
 
-一次“开始生成”只提交一次POST /api/research/tasks，返回202及taskId。后端Controller委托ResearchOrchestrator，使用独立工作流线程池执行第一步；采集池和模型池分开使用。默认工作流2线程、队列8，采集8线程、队列64，模型3线程、队列16；可通过research.executors下workflow/source/llm的threads和queue-capacity配置。队列满时不在HTTP请求线程执行调研，创建的任务标记失败。
+一次“开始生成”只提交一次POST /api/research/tasks，返回202及taskId。后端Controller委托ResearchOrchestrator，使用独立工作流线程池核验一次身份，再分别启动第一、三步；采集池和模型池分开使用。默认工作流2线程、队列8，采集8线程、队列64，模型3线程、队列16；可通过research.executors下workflow/source/llm的threads和queue-capacity配置。门槛提交被拒绝则任务失败；单分支提交被拒绝则该节点失败，另一分支继续。均不在HTTP请求线程运行采集或模型。
+
+编排器采用FutureTask跟踪实际执行工作，以CompletableFuture.thenCombine衔接最终汇总；身份门槛提交完两个分支后立即释放线程，不等待本池子任务，因此单工作线程配置也不会因父子任务互等而死锁（但会串行执行分支）。结构分支不等待第一步来源或模型结束。调用链为resolveIdentity → 两分支collectAfterIdentity（共享同一个Resolved）→ 结构分支采集后调用StructureAgent。
+
+结果沿用CollectionResult：sources按身份来源、第一步新增来源、结构来源顺序合并，重复的HGNC/UniProt只保留一份，不重排来源records；analysis拼接成功正文和结构清单，保留1.x及3.x小节的独立状态、输入覆盖。方法口径按identity_/structure_命名空间合并，方法引用仍可追溯。CollectionResult.status说明两个已接入分支的采集完整性；analysis.status说明分析生成情况；ResearchTask.status说明七步任务范围，三者分开。analysis.elapsedMs为分支分析耗时之和（可能重叠），result.elapsedMs为整项任务实际耗时，不含排队。终态和汇总结果通过现有CAS原子写入Redis，无需迁移存储格式；运行期间只查询小型状态，两个分支均终结后读取汇总结果。
 
 前端每1秒GET /api/research/tasks/{taskId}查询快照；任务结束后GET /api/research/tasks/{taskId}/result读取{task,result}。结果未就绪时返回202，终态返回200；拒绝、取消等情况result可为null。终态与结果原子写入同一个Redis Hash，结果不会早于状态丢失。每次HTTP请求超时15秒，提交和模型调用不自动重试；查询失败可点击“重新查询”，不会重新执行任务。
 
@@ -35,6 +39,56 @@
 - frontend/src/style.css：桌面与移动端布局。
 
 模型正文使用转义文本渲染，不执行返回的HTML。正文证据ID按首次出现顺序显示为数字引用，同一证据沿用同一编号；悬停显示来源名称、说明和URL，点击在新标签页打开来源。正文下方可展开参考来源，Markdown导出沿用相同编号；原始JSON保留证据ID便于核验。统计、方法定义和采集状态分别标注，缺少对应记录或链接时明确提示，不替换为其他证据。引用转换测试：node tests/citations.test.js。
+
+## 第三步的结构检索客户端
+
+`client/RcsbClient.java`提供`collect(uniprotAccession)`及带取消检查的重载，返回现有`SourceResult`，source为rcsb。上游先核验身份，再传入UniProt主accession；客户端不重复查HGNC或UniProt，也不调用模型。
+
+按[RCSB Search API](https://search.rcsb.org/#search-by-uniprot-accession)使用UniProt数据库名与accession精确匹配，返回实验结构的entry编号；保留identifier、score及其他搜索命中字段。搜索分数不解释为结构质量或可药性评分。HTTP 204与明确的零命中返回NO_HITS；错误、结果类型不符、分页重复或总数变化返回FAILED，保留此前取得的数据及审计。达到页数上限时complete=false，不宣称结果完整。
+
+端点为research.collection.endpoints.rcsb，默认https://search.rcsb.org/rcsbsearch/v2/query；复用page-size、max-pages、timeout及通用HTTP来源60秒预算。分页按rcsb_id排序，保留POST请求体、时间和状态；每页前后检查取消，不自动重试。支持传统及扩展PDB编号，由StructureService继续获取PDBe详情，采集结束后由StructureAgent分析。
+
+本地替身测试：`mvn -Dtest=RcsbClientTest test`。官方接口验证默认跳过，显式启用：`mvn -Dtest=RcsbClientTest#queriesOfficialSearchApiWithoutCallingAnyModel -Dresearch.rcsb.live=true test`，只查RCSB，不调用模型。
+
+`client/PdbeClient.java`查询单个PDB条目的`summary`、`experiment`、`ligand_monomers`和`publications`，提供`collect(pdbId)`及带取消检查的重载。端点为`research.collection.endpoints.pdbe`，默认`https://www.ebi.ac.uk/pdbe/api/pdb/entry`，复用通用HTTP客户端的超时、响应大小限制和每条目60秒总预算，不自动重试。
+
+返回source=pdbe的`SourceResult`，records最多一条：`pdbId`、`summary`、`experiment`、`ligandMonomers`、`publications`；各数组保留官方原始字段，缺失分辨率或DOI不填零、不补造。metadata.datasets分别记录四个接口的状态、完整性、记录数和1-based requestIndex，关联请求审计。某个详情失败时继续查询其他详情并保留成功数据，整体为FAILED、complete=false。
+
+摘要404或明确空数组仅表示PDBe摘要未返回，不据此判断RCSB不存在该结构，其余详情不再查询。摘要有效时，配体/论文接口404或明确空数组记为该接口NO_HITS；若摘要显示存在配体实体、配体接口却无数据，则保留为失败缺口。实验详情无数据也保留为失败，不代入零分辨率。非聚合物配体接口不覆盖所有肽类/聚合物配体，不能直接判定apo/holo。传统编号的`pdb_0000`扩展别名可映射到对应旧编号，真正的扩展编号保持原样。
+
+PDBe客户端通过StructureService及ResearchOrchestrator接入第三步，页面展示汇总结果。替身测试：`mvn -Dtest=PdbeClientTest test`；显式官方验证：`mvn -Dtest=PdbeClientTest#queriesOfficialPdbeDetailsWithoutCallingAnyModel -Dresearch.pdbe.live=true test`，只查询PDBe，不调用模型。[PDBe官方说明](https://www.ebi.ac.uk/pdbe/pdbe-rest-api)。
+
+### 结构采集服务
+
+`service/StructureService.java`提供`collect(identity)`、`collect(identity, requestId, cancelled)`和`collectAfterIdentity(target, requestId, resolved, cancelled)`。identity必须来自HGNC/UniProt身份核验；推荐将共享的`TargetIdentityResolver.Resolved`传入collectAfterIdentity，保留身份来源记录与审计，避免重复核验。身份未通过时返回IDENTITY_UNRESOLVED，不访问结构来源。返回沿用CollectionResult，analysis为null；本模块仅采集，不调用模型、不写Redis或任务状态。
+
+调用方应在workflowExecutor等独立协调线程中调用该服务，不能在sourceExecutor中等待本服务。RCSB查询与PDBe查询都提交给现有sourceExecutor（即collectionExecutor，同一个ThreadPoolExecutor），不另建线程池。先完成RCSB清单查询，再按滑动窗口提交PDBe条目，每个条目内部四类详情仍顺序执行。`research.collection.structure-parallelism`默认4（环境变量STRUCTURE_PARALLELISM，范围1至32），限制每次结构采集的在途条目数；全部任务共享的实际线程数和队列仍由sourceExecutor控制。线程池饱和时明确记录失败，不在调用线程执行HTTP，也不自动重试。
+
+sources包含已有身份来源、rcsb及汇总的唯一pdbe来源。PDBe records按RCSB清单顺序保存，每个条目保留原始详情数组；metadata.entries逐条保存rcsbIdentifier、原始状态、完整性、原始metadata、limitations以及1-based recordStartIndex/requestStartIndex。metadata.entries内datasets.requestIndex已调整为汇总pdbe.requests中的1-based位置，客户端原始metadata不变。pdbe.total表示RCSB报告的结构总数（-1为未知），不等于已成功取得详情的数量；requestedEntries和recordedEntries披露实际覆盖。
+
+完整的RCSB零命中只返回rcsb，不请求PDBe，也不编造PDBe查询结果。RCSB分页失败或达到上限时仍查询已经取得的条目，最终返回PARTIAL。已被RCSB命中但PDBe摘要无返回也保留为缺口，不能据此断言没有结构。部分详情失败不影响其他条目，保留成功或部分成功的原始数据与审计；只有清单完整且全部条目详情完整，才返回COLLECTED。每个来源任务开始/结束打印taskId、source、条目标识、线程与耗时。取消在协调等待及客户端边界检查，取消时尝试中断在途任务；不保证远端HTTP请求立即停止。线程池关闭时停止等待未执行的任务，并保留已完成结果。
+
+服务测试：`mvn -Dtest=StructureServiceTest test`，使用真实有界线程池及替身客户端验证窗口上限、单线程池协调、乱序完成后的记录/审计顺序、部分失败、拒绝、取消和关闭；不调用外部API或模型。ResearchOrchestrator已接入StructureService并在采集后调用StructureAgent。
+
+### 第三步结构分析Agent
+
+`agents/StructureAgent.java`分析StructureService返回的证据快照。入口为`analyze(collected)`或`analyze(collected, cancelled)`，也支持与IdentityAgent一致的`analyze(requestId, identity, sources[, cancelled])`形式。返回现有Analysis，不修改原始CollectionResult或sources；调用方负责后续将分析结果与采集结果组装。未核验身份拒绝分析；没有结构来源则保留说明，不调用模型。
+
+第三章固定分三个小节：`3.1 实验结构检索与清单`、`3.2 结构缺口与SBDD机会`、`3.3 预测模型与同源结构替代`，分别对应题目的三项要求。3.1由程序按全部已采集RCSB条目顺序展示PDB编号、实验方法、分辨率、非聚合物配体、DOI及详情状态；字段过长时省略显示，完整内容仍在原始JSON。3.2通过现有llmExecutor调用一次DeepSeek，最多2200输出tokens并关闭thinking，专门分析覆盖、缺口与有前提的SBDD机会。3.3当前由程序根据实际检索状态说明替代路径的适用性与未采集项：有实验命中时注明不触发；完整零命中时以[推断]说明替代路径并明确替代分析未完成；检索失败/不完整时不能断言没有结构。3.3的COMPLETED仅表示状态说明已生成，不代表预测/同源证据已补全。模型失败时三个小节仍保留，3.2展示失败说明，3.1与3.3正文保留。
+
+3.2现已采用Agent工具调用回路：初始请求带RCSB/PDBe工具名称、描述和参数Schema，模型按需请求工具，由应用执行并回传结果，再由模型继续分析；无需补查时仍一次模型调用。没有HTTP/模型失败自动重试；每个后续工具回传会带来下一轮模型请求。同步入口由workflowExecutor等独立协调线程调用，不能占用llmExecutor等待自身子任务。
+
+tools/StructureToolExecutor仅开放已绑定的search_experimental_structures和get_pdb_details。完整有效的已有查询/详情复用本次缓存，额外HTTP使用sourceExecutor；跨任务身份、未知PDB候选、额外参数均拒绝。预测模型、同源序列检索及StepSearch尚未接通，仍列为不可用。默认最多6次工具调用、单工具25秒、Agent总预算120秒，可通过research.structure-agent配置。每次请求独立计数，达到预算停止回路，保留已完成结果。
+
+新增证据使用structure-tools:序号，按工具完成顺序保存原始SourceResult、参数、状态、缓存标记、耗时及请求审计，原始rcsb/pdbe记录编号不变。Analysis.toolSources保留工具来源，ResearchOrchestrator将它汇入sources并保存Redis；旧Analysis JSON缺少toolSources时按空列表读取。工具输出给模型移除请求审计，超过24000字符则仅提供状态/省略说明，原始结果仍可下载。前端数字引用只链接该次工具调用的来源，不借用其他调用的URL。
+
+结构来源总体FAILED时，仍按条目映射及各详情接口的complete/status保留可用字段。PDBe records通过metadata.entries中的recordStartIndex和PDB编号匹配，只有与RCSB命中一致、接口有效的详情可作为结构事实；失败详情即使残留原始字段也不传给模型。RCSB/PDBe每源代表记录预算24000字符，按原始位置编号；每个详情最多提供前16条、嵌套数组/对象最多16项，超过600字符的单字段整体省略。projectionLimits、InputCoverage与统计披露覆盖，原始records不变；完整条目清单与模型看到的代表记录范围分别处理。统计只说明记录数与验证覆盖，不计算apo/holo、药理类别或结构质量评分。
+
+提示词位于`src/main/resources/prompts/third_structure/`：analysis-system.txt、analysis-user.txt、chapter-framework.txt与evidence-methods.json。要求区分未命中、查询失败和科学证据不足；不凭配体有无判断apo/holo或激动/拮抗，不补造分辨率、DOI及状态缺口。AlphaFold、ESM和同源结构当前未采集，3.3仅说明适用性及待补查项，不能声称已取得替代证据。当前第三章分三节，后续最终简报可由报告组装器按最终模板重组。
+
+模型引用必须来自本次rcsb/pdbe记录、状态、统计及身份/方法白名单，至少关联一条结构来源引用；跨章节、未提供记录、纯数字引用、无引用及截断输出均失败。数字编号仍由前端展示层生成。模型失败、超时、线程池拒绝/关闭时，Analysis为FAILED或TIMED_OUT，保留3.1清单与3.2失败说明；COMPLETED只表示分析生成成功，不覆盖原采集完整性。取消传播CancellationException，协调等待与模型返回后均检查取消，并尝试中断在途任务；不能保证远端请求立即停止。
+
+测试：`mvn -Dtest=StructureAgentTest test`。本地HTTP替代模型和官方API，验证StructureService→StructureAgent的数据契约、字段/记录裁减、部分失败、引用隔离、超时、拒绝、取消（含迟到结果）及关闭；默认不消耗真实模型额度。当前已通过ResearchOrchestrator接入任务与页面。RCSB/PDBe记录引用按各自PDB编号链接到对应条目，不使用另一条记录的查询URL；悬停显示数字引用的来源链接。
 
 ## 验证
 
@@ -62,7 +116,7 @@ OMIM需要服务端OMIM_API_KEY。缺少密钥返回NOT_CONFIGURED，既不请�
 
 配置位于application.yaml的research.collection：timeout、page-size、max-pages、gwas-timeout、gwas-budget、gwas-max-attempts、omim-api-key及endpoints。端点覆盖仅供可信服务端配置和本地测试，前端不能指定请求URL。异步任务将最终结果（含原始记录、模型输出及审计）保存到Redis，查询状态只读取小型快照。页面每源最多预览3条，可下载完整JSON；同一标签页刷新后恢复查询，超过保留期限返回404。同步调试接口仍只随响应返回结果。
 
-核心调用：ResearchTaskController → ResearchOrchestrator → IdentityCollectionService（TargetIdentityResolver / IdentitySourceClients / OfficialApiHttpClient）→ IdentityAgent（IdentityEvidenceService字段精简与统计、三次ChatClient模型调用及引用校验）。原IdentityCollectionController同步调试入口仍复用同一采集服务。
+核心调用：ResearchTaskController → ResearchOrchestrator → IdentityCollectionService.resolveIdentity；核验成功后并行启动IdentityCollectionService.collectAfterIdentity → IdentityAgent，以及StructureService.collectAfterIdentity → StructureAgent。各分支内部复用OfficialApiHttpClient与对应客户端，模型分别使用llmExecutor。原IdentityCollectionController同步调试接口仍只运行第一步。
 
 IdentityCollectionIntegrationTest使用本地HTTP替身覆盖身份交叉核验、分页、部分失败、密钥处理，以及采集后三个小节调用、证据输入、模型错误/超时、无效引用、截断回答和超长字段精简；不访问外部API或真实模型。
 

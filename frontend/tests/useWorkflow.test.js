@@ -33,7 +33,7 @@ test('new generation reads saved result and renders step completion', async () =
     return response(task())
   }, null, async (ui, saved) => {
     await ui.generate()
-    assert.equal(ui.status.value, 'completed')
+    assert.equal(ui.status.value, 'partial')
     assert.equal(ui.completedSteps.value, 1)
     assert.equal(ui.result.value.analysis.answer, '正文')
     assert.equal(saved.get('targetsearch:last-task'), id)
@@ -47,9 +47,23 @@ test('refresh resumes the same task without creating a new one', async () => {
     calls.push(options.method)
     return url.endsWith('/result') ? response({ task: task(), result }) : response(task())
   }, id, async ui => {
-    await until(() => ui.status.value === 'completed')
+    await until(() => ui.status.value === 'partial')
     assert.equal(ui.taskId.value, id)
     assert.ok(calls.every(method => method !== 'POST'))
+  })
+})
+
+test('a failed branch keeps the successful chapter as partial output', async () => {
+  const partialTask = { ...task(), nodes: [
+    { nodeId: 'identity', nodeName: '第一步', status: 'FAILED', attempt: 1 },
+    { nodeId: 'structure', nodeName: '第三步', status: 'COMPLETED', attempt: 1 },
+  ] }
+  const partial = { ...result, analysis: { status: 'FAILED', answer: '结构清单', sections: [{ id: '3.1', status: 'COMPLETED' }] } }
+  await mounted(async url => url.endsWith('/result') ? response({ task: partialTask, result: partial }) : response(partialTask), id, async ui => {
+    await until(() => ui.status.value === 'partial')
+    assert.equal(ui.completedSteps.value, 1)
+    assert.equal(ui.result.value.analysis.answer, '结构清单')
+    assert.equal(ui.error.value, '')
   })
 })
 

@@ -28,12 +28,17 @@ spring:
       read-timeout: 90s
 
 research:
+  structure-agent:
+    max-tool-calls: ${STRUCTURE_AGENT_MAX_TOOL_CALLS:6}
+    tool-timeout: ${STRUCTURE_AGENT_TOOL_TIMEOUT:PT25S}
+    budget: ${STRUCTURE_AGENT_BUDGET:PT120S}
   task:
     retention: ${RESEARCH_TASK_RETENTION:PT24H}
   collection:
     timeout: 20s
     page-size: 20
     max-pages: 20
+    structure-parallelism: ${STRUCTURE_PARALLELISM:4}
     gwas-timeout: 35s
     gwas-budget: 90s
     gwas-max-attempts: 2

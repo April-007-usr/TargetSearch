@@ -29,8 +29,16 @@ function targetUrl(identity) {
   return /^ENSG\d+$/.test(identity?.ensemblGeneId || '') ? `https://platform.opentargets.org/target/${identity.ensemblGeneId}` : null
 }
 
+function pdbId(value) {
+  if (typeof value !== 'string' || !/^(?:[1-9][a-z0-9]{3}|pdb_[a-z0-9]{8})$/i.test(value)) return null
+  const id = value.toLowerCase()
+  return /^pdb_0000[1-9][a-z0-9]{3}$/.test(id) ? id.slice(8) : id
+}
+
 function recordUrl(source, record, identity) {
   switch (source) {
+    case 'rcsb': return pdbId(record.identifier) ? `https://www.rcsb.org/structure/${pdbId(record.identifier)}` : null
+    case 'pdbe': return pdbId(record.pdbId) ? `https://www.ebi.ac.uk/pdbe/entry/pdb/${pdbId(record.pdbId)}` : null
     case 'hgnc': return /^HGNC:\d+$/.test(record.hgnc_id || '') ? `https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/${record.hgnc_id}` : null
     case 'uniprot': return /^[A-Z0-9]+$/.test(record.primaryAccession || '') ? `https://www.uniprot.org/uniprotkb/${record.primaryAccession}/entry` : null
     case 'ensembl': return /^ENSG\d+$/.test(record.id || '') ? `https://www.ensembl.org/Homo_sapiens/Gene/Summary?g=${record.id}` : null
@@ -69,7 +77,16 @@ function resolveCitation(id, result) {
     const index = Number(suffix) - 1
     const record = Number.isSafeInteger(index) ? source.records?.[index] : null
     if (!record || typeof record !== 'object') return { label: `${name} · 记录缺失`, note: '当前结果中未找到对应原始记录，无法关联链接。', urls: [] }
+    if (sourceId === 'structure-tools') {
+      const direct = uniqueUrls([record._links?.self?.href])
+      const audits = uniqueUrls((record.result?.requests || []).filter(request => request.method === 'GET').map(request => request.url))
+      return { label: `${name} · 调用 ${suffix}`, note: `工具：${record.toolName || '未知'}；状态：${record.status || '未知'}。${record.cached ? '复用本次已采集结果。' : ''}失败或省略的数据仅支持状态与缺口说明。`,
+        urls: (direct.length ? direct : audits).slice(0, 1) }
+    }
     const direct = uniqueUrls([recordUrl(sourceId, record, result.identity), record._links?.self?.href])
+    if (['rcsb', 'pdbe'].includes(sourceId) && !direct.length) {
+      return { label: `${name} · 记录 ${suffix}`, note: '当前结构记录缺少有效PDB编号，无法关联条目链接。', urls: [] }
+    }
     return { label: `${name} · 记录 ${suffix}`, note: direct.length ? '对应数据库条目或来源入口；完整记录见下载的采集数据。' : '链接指向本次来源查询；完整记录见下载的采集数据。',
       urls: direct.length ? direct.slice(0, 1) : queryUrls(source, result.identity) }
   }

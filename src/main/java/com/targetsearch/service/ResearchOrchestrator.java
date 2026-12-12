@@ -1,120 +1,254 @@
 package com.targetsearch.service;
 
+import com.targetsearch.agents.StructureAgent;
 import com.targetsearch.model.collection.CollectionResult;
-import com.targetsearch.task.NodeStatus;
-import com.targetsearch.task.ResearchTask;
-import com.targetsearch.task.TaskStatus;
+import com.targetsearch.model.collection.CollectionResult.*;
+import com.targetsearch.task.*;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
+import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
-/**
- * 异步调研入口。当前只接入第一步，其余步骤明确跳过，整体结果为部分完成。
- * 快照与第一步结果由TaskService保存到Redis，完成句柄也可供内部调用方使用。
- */
+/** 共享身份门槛后并行执行第一、三步；协调回调不占线程等待同池子任务。 */
 @Service
 public class ResearchOrchestrator {
     private static final Logger log = LoggerFactory.getLogger(ResearchOrchestrator.class);
     private final TaskService tasks;
     private final IdentityCollectionService identity;
+    private final StructureService structure;
+    private final StructureAgent structureAgent;
     private final ExecutorService executor;
     private final AtomicBoolean stopping = new AtomicBoolean();
-    private final ConcurrentMap<String, CompletableFuture<CollectionResult>> pending = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Run> pending = new ConcurrentHashMap<>();
+    private final JsonMapper json = JsonMapper.builder().build();
+
+    private static final class Run {
+        final String taskId;
+        final long submittedAt = System.nanoTime();
+        final CompletableFuture<CollectionResult> result = new CompletableFuture<>();
+        final Set<Future<?>> work = ConcurrentHashMap.newKeySet();
+        long startedAt;
+        Run(String taskId) { this.taskId = taskId; }
+    }
+    private record Branch(CollectionResult result, NodeStatus status) {}
 
     public ResearchOrchestrator(TaskService tasks, IdentityCollectionService identity,
+            StructureService structure, StructureAgent structureAgent,
             @Qualifier("workflowExecutor") ExecutorService executor) {
         this.tasks = tasks;
         this.identity = identity;
+        this.structure = structure;
+        this.structureAgent = structureAgent;
         this.executor = executor;
     }
 
-    /** result只读地暴露异步结果；取消应调用cancelTask，而不是取消调用方自己的Future。 */
+    /** result只读地暴露异步结果；取消应调用cancelTask。 */
     public record Submission(String taskId, CompletionStage<CollectionResult> result) {}
 
-    /** 先创建任务记录，再提交后台工作；提交被拒绝时任务标记失败，结果句柄异常结束。 */
     public Submission submit(String target) {
         if (stopping.get()) throw new RejectedExecutionException("调研服务正在关闭");
         ResearchTask task = tasks.createTask(target);
-        String taskId = task.taskId();
-        CompletableFuture<CollectionResult> result = new CompletableFuture<>();
-        pending.put(taskId, result);
-        result.whenComplete((value, error) -> pending.remove(taskId, result));
-        long submittedAt = System.nanoTime();
-        try {
-            if (stopping.get()) throw new RejectedExecutionException("调研服务正在关闭");
-            executor.execute(() -> {
-                long startedAt = System.nanoTime();
-                try {
-                    result.complete(run(taskId, submittedAt, startedAt));
-                } catch (RuntimeException error) {
-                    finishFailure(taskId, error);
-                    log.warn("调研任务执行退出 taskId={} target={} thread={} elapsedMs={} errorType={}",
-                            taskId, task.target(), Thread.currentThread().getName(), elapsed(startedAt),
-                            error.getClass().getSimpleName());
-                    result.completeExceptionally(error);
-                }
-            });
-        } catch (RejectedExecutionException error) {
-            finishFailure(taskId, error);
-            result.completeExceptionally(error);
-        }
-        return new Submission(taskId, result.minimalCompletionStage());
+        Run run = new Run(task.taskId());
+        pending.put(run.taskId, run);
+        run.result.whenComplete((value, error) -> {
+            pending.remove(run.taskId, run);
+            if (error != null) run.work.forEach(future -> future.cancel(true));
+        });
+        schedule(run, () -> { start(run); return null; }).whenComplete((ignored, error) -> {
+            if (error != null) fail(run, error);
+        });
+        return new Submission(run.taskId, run.result.minimalCompletionStage());
     }
 
-    /** 逻辑取消，阻止迟到结果写回；已在途的网络调用由其超时机制收尾。 */
+    /** 先提交取消终态，再中断本地协调任务；迟到结果不能写回。 */
     public ResearchTask cancelTask(String taskId) {
         ResearchTask cancelled = tasks.cancelTask(taskId);
-        CompletableFuture<CollectionResult> result = pending.get(taskId);
-        if (result != null) result.completeExceptionally(new CancellationException("调研任务已取消"));
+        Run run = pending.get(taskId);
+        if (run != null) run.result.completeExceptionally(new CancellationException("调研任务已取消"));
         return cancelled;
     }
 
-    private CollectionResult run(String taskId, long submittedAt, long startedAt) {
-        checkActive(taskId);
-        ResearchTask running = tasks.updateTaskStatus(taskId, TaskStatus.RUNNING, "正在执行第一步");
-        log.info("调研任务开始执行 taskId={} target={} thread={} queueWaitMs={}",
-                taskId, running.target(), Thread.currentThread().getName(),
-                TimeUnit.NANOSECONDS.toMillis(startedAt - submittedAt));
-        tasks.updateNodeStatus(taskId, "identity", 0, NodeStatus.RUNNING, "核验身份、采集数据并分析", null);
-        CollectionResult result = identity.collect(running.target(), taskId, () -> stopped(taskId));
-        checkActive(taskId);
-        if (result.identity() == null) {
-            tasks.updateNodeStatus(taskId, "identity", 1, NodeStatus.FAILED, "身份核验未通过", result.message());
-            ResearchTask finished = tasks.finishTaskWithResult(taskId, TaskStatus.FAILED, "身份核验未通过，已停止后续步骤", result);
-            return logFinished(finished, result, startedAt);
+    /** 只启动分支、注册汇总回调，不join/get工作流线程池中的子任务。 */
+    private void start(Run run) {
+        checkActive(run.taskId);
+        run.startedAt = System.nanoTime();
+        ResearchTask running = tasks.updateTaskStatus(run.taskId, TaskStatus.RUNNING, "核验身份后并行执行第1、3步");
+        log.info("调研任务开始执行 taskId={} target={} thread={} queueWaitMs={}", run.taskId, running.target(),
+                Thread.currentThread().getName(), TimeUnit.NANOSECONDS.toMillis(run.startedAt - run.submittedAt));
+        tasks.updateNodeStatus(run.taskId, "identity", 0, NodeStatus.RUNNING, "核验身份，随后采集并分析第一步", null);
+        TargetIdentityResolver.Resolved resolved = identity.resolveIdentity(running.target(), () -> stopped(run.taskId));
+        checkActive(run.taskId);
+        if (resolved.identity() == null) {
+            CollectionResult result = new CollectionResult(run.taskId, running.target(), "IDENTITY_UNRESOLVED", null,
+                    elapsed(run.startedAt), resolved.error(), resolved.sources(), List.of("身份核验未通过，未启动业务分支或模型分析"), null);
+            tasks.updateNodeStatus(run.taskId, "identity", 1, NodeStatus.FAILED, "身份核验未通过", resolved.error());
+            ResearchTask finished = tasks.finishTaskWithResult(run.taskId, TaskStatus.FAILED, "身份核验未通过，已停止后续步骤", result);
+            logFinished(finished, run);
+            run.result.complete(result);
+            return;
         }
-        boolean complete = "COLLECTED".equals(result.status()) && result.analysis() != null
-                && "COMPLETED".equals(result.analysis().status());
-        tasks.updateNodeStatus(taskId, "identity", 1, complete ? NodeStatus.COMPLETED : NodeStatus.PARTIAL,
-                result.message(), null);
+        tasks.updateNodeStatus(run.taskId, "structure", 0, NodeStatus.QUEUED, "身份已核验，等待结构分支调度", null);
         for (var node : running.nodes()) {
-            if (!"identity".equals(node.nodeId())) {
-                tasks.updateNodeStatus(taskId, node.nodeId(), 0, NodeStatus.SKIPPED, "本步骤尚未接入", null);
-            }
+            if (!Set.of("identity", "structure").contains(node.nodeId()))
+                tasks.updateNodeStatus(run.taskId, node.nodeId(), 0, NodeStatus.SKIPPED, "本步骤尚未接入", null);
         }
-        ResearchTask finished = tasks.finishTaskWithResult(taskId, TaskStatus.PARTIAL, "第一步已结束；第2–7步尚未接入，请查看采集与分析缺口", result);
-        return logFinished(finished, result, startedAt);
+        CompletableFuture<Branch> first = branch(run, "identity", resolved,
+                () -> identity.collectAfterIdentity(running.target(), run.taskId, resolved, () -> stopped(run.taskId)));
+        CompletableFuture<Branch> third = branch(run, "structure", resolved, () -> {
+            CollectionResult collected = structure.collectAfterIdentity(running.target(), run.taskId, resolved, () -> stopped(run.taskId));
+            checkActive(run.taskId);
+            Analysis analysis;
+            try { analysis = Objects.requireNonNull(structureAgent.analyze(collected, () -> stopped(run.taskId))); }
+            catch (RuntimeException error) {
+                checkActive(run.taskId);
+                log.warn("结构模型分析异常 taskId={} errorType={}", run.taskId, error.getClass().getSimpleName());
+                analysis = failedAnalysis("structure", "结构分析执行异常，已保留采集数据；未自动重试");
+            }
+            List<SourceResult> sources = new ArrayList<>(collected.sources());
+            sources.addAll(analysis.toolSources());
+            boolean toolComplete = analysis.toolSources().stream().allMatch(SourceResult::complete);
+            return new CollectionResult(collected.requestId(), collected.target(), toolComplete ? collected.status() : "PARTIAL", collected.identity(),
+                    collected.elapsedMs() + analysis.elapsedMs(), analysis.message(), List.copyOf(sources), collected.limitations(), analysis);
+        });
+        first.thenCombine(third, (one, three) -> finish(run, resolved, one, three)).whenComplete((result, error) -> {
+            if (error != null) fail(run, error);
+            else run.result.complete(result);
+        });
     }
 
-    private CollectionResult logFinished(ResearchTask task, CollectionResult result, long startedAt) {
-        log.info("调研任务执行结束 taskId={} target={} thread={} status={} elapsedMs={}",
-                task.taskId(), task.target(), Thread.currentThread().getName(), task.status(), elapsed(startedAt));
+    private CompletableFuture<Branch> branch(Run run, String nodeId, TargetIdentityResolver.Resolved resolved,
+            Supplier<CollectionResult> collect) {
+        long queuedAt = System.nanoTime();
+        return schedule(run, () -> {
+            checkActive(run.taskId);
+            if (nodeId.equals("structure")) tasks.updateNodeStatus(run.taskId, nodeId, 0, NodeStatus.RUNNING, "采集结构并分析证据", null);
+            log.info("调研分支开始 taskId={} node={} thread={} queueWaitMs={}", run.taskId, nodeId,
+                    Thread.currentThread().getName(), elapsed(queuedAt));
+            return Objects.requireNonNull(collect.get());
+        }).handle((result, error) -> {
+            checkActive(run.taskId);
+            NodeStatus status;
+            String errorMessage = null;
+            if (error != null) {
+                Throwable cause = unwrap(error);
+                errorMessage = cause instanceof RejectedExecutionException ? "工作流线程池繁忙，本分支未能启动"
+                        : "本分支执行异常，已保留其他分支结果；未自动重试";
+                log.warn("调研分支失败 taskId={} node={} errorType={}", run.taskId, nodeId, cause.getClass().getSimpleName());
+                result = new CollectionResult(run.taskId, resolved.identity().symbol(), "PARTIAL", resolved.identity(),
+                        elapsed(queuedAt), errorMessage, List.of(), List.of(errorMessage), failedAnalysis(nodeId, errorMessage));
+                status = NodeStatus.FAILED;
+            } else {
+                if (!run.taskId.equals(result.requestId()) || !resolved.identity().equals(result.identity()))
+                    throw new IllegalStateException("分支返回的任务编号或身份不一致");
+                status = "COLLECTED".equals(result.status()) && result.analysis() != null
+                        && "COMPLETED".equals(result.analysis().status()) ? NodeStatus.COMPLETED : NodeStatus.PARTIAL;
+            }
+            var node = tasks.getTask(run.taskId).nodes().stream().filter(n -> n.nodeId().equals(nodeId)).findFirst().orElseThrow();
+            tasks.updateNodeStatus(run.taskId, nodeId, node.attempt(), status, result.message(), errorMessage);
+            log.info("调研分支结束 taskId={} node={} status={} elapsedMs={}", run.taskId, nodeId, status, elapsed(queuedAt));
+            return new Branch(result, status);
+        });
+    }
+
+    private CollectionResult finish(Run run, TargetIdentityResolver.Resolved resolved, Branch first, Branch third) {
+        checkActive(run.taskId);
+        List<Branch> branches = List.of(first, third);
+        Map<String, SourceResult> sources = new LinkedHashMap<>();
+        resolved.sources().forEach(source -> sources.put(source.source(), source));
+        Set<String> limitations = new LinkedHashSet<>();
+        limitations.add("本次仅接入第1、3步；第2、4、5、6、7步尚未接入，结果不是完整七步报告。");
+        List<SectionAnalysis> sections = new ArrayList<>();
+        List<InputCoverage> coverage = new ArrayList<>();
+        ObjectNode guide = json.createObjectNode().put("evidenceId", "methods:interpretation");
+        List<String> answers = new ArrayList<>();
+        boolean analyzed = true, timedOut = false;
+        long analysisElapsed = 0;
+        for (int i = 0; i < branches.size(); i++) {
+            CollectionResult result = branches.get(i).result();
+            result.sources().forEach(source -> sources.putIfAbsent(source.source(), source));
+            limitations.addAll(result.limitations());
+            Analysis analysis = result.analysis();
+            analyzed &= analysis != null && "COMPLETED".equals(analysis.status());
+            if (analysis == null) continue;
+            timedOut |= "TIMED_OUT".equals(analysis.status());
+            analysisElapsed += analysis.elapsedMs();
+            sections.addAll(analysis.sections());
+            coverage.addAll(analysis.inputCoverage());
+            if (analysis.answer() != null && !analysis.answer().isBlank()) answers.add(analysis.answer());
+            if (analysis.interpretationGuide() != null) {
+                String prefix = i == 0 ? "identity_" : "structure_";
+                for (var entry : analysis.interpretationGuide().properties())
+                    if (!entry.getKey().equals("evidenceId")) guide.set(prefix + entry.getKey(), entry.getValue().deepCopy());
+            }
+        }
+        List<SourceResult> toolSources = branches.stream().map(b -> b.result().analysis()).filter(Objects::nonNull)
+                .flatMap(analysis -> analysis.toolSources().stream()).toList();
+        Analysis merged = new Analysis(analyzed ? "COMPLETED" : timedOut ? "TIMED_OUT" : "FAILED",
+                String.join("\n\n", answers), analysisElapsed, analyzed ? "第1、3步分析已生成；其余步骤尚未接入"
+                : "部分分支分析失败或未完成，已保留成功章节、结构清单与原始数据；未自动重试", List.copyOf(coverage), List.copyOf(sections), guide, toolSources);
+        boolean collected = branches.stream().allMatch(b -> "COLLECTED".equals(b.result().status()));
+        boolean usable = branches.stream().anyMatch(b -> b.status() == NodeStatus.COMPLETED || b.status() == NodeStatus.PARTIAL);
+        CollectionResult result = new CollectionResult(run.taskId, resolved.identity().symbol(), collected ? "COLLECTED" : "PARTIAL",
+                resolved.identity(), elapsed(run.startedAt), "第1、3步已结束；请结合分支状态与证据缺口阅读", List.copyOf(sources.values()),
+                List.copyOf(limitations), merged);
+        ResearchTask finished = tasks.finishTaskWithResult(run.taskId, usable ? TaskStatus.PARTIAL : TaskStatus.FAILED,
+                usable ? "第1、3步已结束；其余五步尚未接入，已保留本次结果与缺口" : "第1、3步均执行失败，已保留身份及诊断信息", result);
+        logFinished(finished, run);
         return result;
     }
 
-    private static long elapsed(long startedAt) {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+    private Analysis failedAnalysis(String nodeId, String message) {
+        String id = nodeId.equals("identity") ? "1" : "3";
+        String title = nodeId.equals("identity") ? "第一步 靶点身份与可药性" : "第三步 PDB 结构实查";
+        return new Analysis("FAILED", "", 0, message, List.of(),
+                List.of(new SectionAnalysis(id, title, "FAILED", "", 0, message, List.of())), null);
     }
 
-    private boolean stopped(String taskId) {
-        return stopping.get() || tasks.getTask(taskId).status().isTerminal();
+    /** 跟踪实际FutureTask，使取消/关闭能中断协调工作；done将异常传给完成回调。 */
+    private <T> CompletableFuture<T> schedule(Run run, Supplier<T> work) {
+        CompletableFuture<T> completion = new CompletableFuture<>();
+        FutureTask<T> task = new FutureTask<>(work::get) {
+            @Override protected void done() {
+                run.work.remove(this);
+                try { completion.complete(get()); }
+                catch (ExecutionException error) { completion.completeExceptionally(error.getCause()); }
+                catch (CancellationException error) { completion.completeExceptionally(error); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); completion.completeExceptionally(error); }
+            }
+        };
+        run.work.add(task);
+        try {
+            if (stopping.get() || run.result.isDone()) throw new CancellationException("任务已结束或服务已关闭");
+            executor.execute(task);
+        } catch (RuntimeException error) {
+            completion.completeExceptionally(error);
+            task.cancel(false);
+        }
+        return completion;
     }
 
+    private void fail(Run run, Throwable error) {
+        if (run.result.isDone()) return;
+        Throwable cause = unwrap(error);
+        RuntimeException failure = cause instanceof RuntimeException runtime ? runtime : new IllegalStateException("调研执行异常");
+        finishFailure(run.taskId, failure);
+        run.result.completeExceptionally(failure);
+    }
+
+    private void logFinished(ResearchTask task, Run run) {
+        log.info("调研任务执行结束 taskId={} target={} thread={} status={} elapsedMs={}", task.taskId(), task.target(),
+                Thread.currentThread().getName(), task.status(), elapsed(run.startedAt));
+    }
+
+    private boolean stopped(String taskId) { return stopping.get() || tasks.getTask(taskId).status().isTerminal(); }
     private void checkActive(String taskId) {
         if (stopped(taskId) || Thread.currentThread().isInterrupted()) throw new CancellationException("任务已结束或服务已关闭");
     }
@@ -123,33 +257,37 @@ public class ResearchOrchestrator {
         try {
             ResearchTask task = tasks.getTask(taskId);
             if (task.status().isTerminal()) return;
-            if (stopping.get()) {
-                tasks.updateTaskStatus(taskId, TaskStatus.INTERRUPTED, "服务正在关闭，本次调研中断");
-            } else {
-                String message = error instanceof RejectedExecutionException ? "执行线程池繁忙，任务未能启动"
-                        : "调研执行异常，已保留已有步骤状态";
-                var node = task.nodes().stream().filter(n -> "identity".equals(n.nodeId())).findFirst().orElseThrow();
-                if (task.status() == TaskStatus.RUNNING && !node.status().isTerminal()) {
-                    tasks.updateNodeStatus(taskId, "identity", node.attempt(), NodeStatus.FAILED, message, message);
+            if (stopping.get()) tasks.updateTaskStatus(taskId, TaskStatus.INTERRUPTED, "服务正在关闭，本次调研中断");
+            else {
+                String message = error instanceof RejectedExecutionException ? "执行线程池繁忙，任务未能启动" : "调研编排异常，已保留已有步骤状态";
+                // 门槛失败时尚无并发分支，可明确标记identity失败；
+                // 分支已放行后直接原子关闭整体任务，避免与另一个分支的终态更新竞争。
+                boolean gate = task.nodes().stream().anyMatch(n -> n.nodeId().equals("structure") && n.status() == NodeStatus.BLOCKED);
+                if (gate) {
+                    var node = task.nodes().stream().filter(n -> n.nodeId().equals("identity")).findFirst().orElseThrow();
+                    if (node.status() == NodeStatus.RUNNING) tasks.updateNodeStatus(taskId, "identity", node.attempt(), NodeStatus.FAILED, message, message);
                 }
                 tasks.updateTaskStatus(taskId, TaskStatus.FAILED, message);
             }
         } catch (RuntimeException persistenceError) {
-            // 并发终态优先；真正的存储故障不能伪装成已成功写入失败状态。
             error.addSuppressed(persistenceError);
             log.warn("任务终结状态写入未成功 taskId={} errorType={}", taskId, persistenceError.getClass().getSimpleName());
         }
         log.warn("调研执行失败 taskId={} errorType={}", taskId, error.getClass().getSimpleName());
     }
 
-    /** Spring销毁执行池之前，先终结排队及运行任务，避免队列被丢弃后永远显示等待中。 */
-    @PreDestroy
-    public void shutdown() {
+    private static Throwable unwrap(Throwable error) {
+        while ((error instanceof CompletionException || error instanceof ExecutionException) && error.getCause() != null) error = error.getCause();
+        return error;
+    }
+    private static long elapsed(long startedAt) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt); }
+
+    @PreDestroy public void shutdown() {
         stopping.set(true);
-        pending.forEach((taskId, future) -> {
+        pending.forEach((taskId, run) -> {
             CancellationException interrupted = new CancellationException("调研服务正在关闭");
             finishFailure(taskId, interrupted);
-            future.completeExceptionally(interrupted);
+            run.result.completeExceptionally(interrupted);
         });
     }
 }

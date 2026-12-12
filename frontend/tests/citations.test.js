@@ -77,3 +77,42 @@ test('HTML stays plain text and raw evidence IDs are not mutated', () => {
 test('empty reports remain empty', () => {
   assert.deepEqual(createCitationReport(null), { tokens: [], references: [], text: '', markdown: '' })
 })
+
+test('structure citations link to the referenced entry rather than the first audit URL', () => {
+  const result = report('清单[rcsb:2]详情[pdbe:2]', [
+    source('rcsb', [{ identifier: '7VV6' }, { identifier: '7VV5' }]),
+    source('pdbe', [{ pdbId: '7vv6' }, { pdbId: '7vv5' }], [{ method: 'GET', url: 'https://www.ebi.ac.uk/pdbe/api/pdb/entry/summary/7vv6' }]),
+  ])
+  assert.equal(result.references[0].url, 'https://www.rcsb.org/structure/7vv5')
+  assert.equal(result.references[1].url, 'https://www.ebi.ac.uk/pdbe/entry/pdb/7vv5')
+  assert.match(result.references[1].label, /PDBe/)
+})
+
+test('legacy aliases and genuine extended PDB identifiers retain the correct entry mapping', () => {
+  const result = report('[rcsb:1][rcsb:2]', [source('rcsb', [{ identifier: 'PDB_00007VV6' }, { identifier: 'pdb_1000axyz' }])])
+  assert.equal(result.references[0].url, 'https://www.rcsb.org/structure/7vv6')
+  assert.equal(result.references[1].url, 'https://www.rcsb.org/structure/pdb_1000axyz')
+})
+
+test('invalid PDB identifiers do not substitute another entries audit link', () => {
+  const result = report('[pdbe:1]', [source('pdbe', [{ pdbId: '../../invalid' }], [{ method: 'GET', url: 'https://example.org/summary/7vv6' }])])
+  assert.equal(result.references[0].url, null)
+  assert.match(result.references[0].note, /有效PDB编号/)
+})
+
+test('tool citations use that specific call result rather than another calls audit', () => {
+  const result = report('[structure-tools:2]', [source('structure-tools', [
+    { toolName: 'get_pdb_details', status: 'SUCCESS', result: { requests: [{ method: 'GET', url: 'https://example.org/7vv6' }] } },
+    { toolName: 'get_pdb_details', status: 'SUCCESS', cached: true, _links: { self: { href: 'https://www.ebi.ac.uk/pdbe/entry/pdb/7vv5' } } },
+  ], [{ method: 'GET', url: 'https://example.org/7vv6' }])])
+  assert.equal(result.references[0].url, 'https://www.ebi.ac.uk/pdbe/entry/pdb/7vv5')
+  assert.match(result.references[0].note, /复用/)
+})
+
+test('a failed tool without a source URL does not borrow another call link', () => {
+  const result = report('[structure-tools:1]', [source('structure-tools', [
+    { toolName: 'get_pdb_details', status: 'FAILED', result: { requests: [] } },
+  ], [{ method: 'GET', url: 'https://example.org/another-call' }])])
+  assert.equal(result.references[0].url, null)
+  assert.match(result.references[0].note, /FAILED/)
+})

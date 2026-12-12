@@ -10,6 +10,7 @@ public class CollectionProperties {
     private Duration timeout = Duration.ofSeconds(20);
     private int pageSize = 20;
     private int maxPages = 20;
+    private int structureParallelism = 4;
     private String omimApiKey = "";
     private Duration gwasTimeout = Duration.ofSeconds(35);
     private Duration gwasBudget = Duration.ofSeconds(90);
@@ -22,7 +23,9 @@ public class CollectionProperties {
             "open-targets", "https://api.platform.opentargets.org/graphql",
             "gwas", "https://www.ebi.ac.uk/gwas/rest/api/v2",
             "omim", "https://api.omim.org/api",
-            "clinvar", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"));
+            "clinvar", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils",
+            "rcsb", "https://search.rcsb.org/rcsbsearch/v2/query",
+            "pdbe", "https://www.ebi.ac.uk/pdbe/api/pdb/entry"));
 
     public Duration getTimeout() { return timeout; }
     public void setTimeout(Duration timeout) { this.timeout = timeout; }
@@ -30,6 +33,8 @@ public class CollectionProperties {
     public void setPageSize(int pageSize) { this.pageSize = pageSize; }
     public int getMaxPages() { return maxPages; }
     public void setMaxPages(int maxPages) { this.maxPages = maxPages; }
+    public int getStructureParallelism() { return structureParallelism; }
+    public void setStructureParallelism(int value) { this.structureParallelism = value; }
     public String getOmimApiKey() { return omimApiKey; }
     public void setOmimApiKey(String omimApiKey) { this.omimApiKey = omimApiKey; }
     public Duration getGwasTimeout() { return gwasTimeout; }

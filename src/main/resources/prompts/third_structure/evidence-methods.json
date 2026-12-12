@@ -1,0 +1,18 @@
+{
+  "evidenceId": "methods:interpretation",
+  "structureSearch": {
+    "source": "https://search.rcsb.org/#search-by-uniprot-accession",
+    "scope": "本次按UniProt交叉引用获取实验条目；返回类型entry只标识条目，不核验构建体、口袋、配体功能或全部序列覆盖。分页未完整不能声称全量。"
+  },
+  "structureDetails": {
+    "source": "https://www.ebi.ac.uk/pdbe/api/doc/pdb.html",
+    "scope": "PDBe summary、experiment、ligand_monomers及publications各自有状态。已返回的记录与失败/无返回分别解释；缺失分辨率或DOI不补造。非聚合物配体列表不替代聚合物配体、直接结合与药理证据。"
+  },
+  "analysisRules": {
+    "resolution": "保留实际分辨率及实验方法；缺失值不是0，单个分辨率值不能替代结构坐标、局部质量及口袋核验。",
+    "ligandState": "仅凭非聚合物配体有无不能判定本靶点apo/holo、激动/拮抗或效力。",
+    "gaps": "按类型/状态分别说明已有覆盖、本次完整核验范围内未见或待核验。采集完整不等于功能/状态分类完整，代表记录和字段省略不能证明全局缺失；查询失败、无返回与科学缺口分开。",
+    "sbddOpportunity": "每项机会以[推断]标注，连接具体覆盖证据、缺口判断、潜在设计用途、适用前提与待验证问题；未知状态或来源失败不能直接变成机会。",
+    "prediction": "完整RCSB零命中才进入无实验命中的替代分支。当前未检索预测模型或同源结构，应明确替代分析未完成；只有实际提供可追溯替代证据时才说明其标识、来源、映射、质量信息和用途，统一标注[推断]，不混作实验结构。"
+  }
+}

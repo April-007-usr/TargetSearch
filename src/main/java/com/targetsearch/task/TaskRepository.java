@@ -25,7 +25,7 @@ public interface TaskRepository {
         return compareAndSet(task, expectedVersion, null);
     }
 
-    /** 原子更新快照及第一步结果；result为null时保留已有结果，不删除。 */
+    /** 原子更新快照及汇总结果；result为null时保留已有结果，不删除。 */
     UpdateResult compareAndSet(ResearchTask task, long expectedVersion, CollectionResult result);
 
     /** 结果与任务存放在同一个Redis Hash内，共享保留期限。 */

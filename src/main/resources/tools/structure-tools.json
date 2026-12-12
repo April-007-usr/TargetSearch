@@ -1,0 +1,137 @@
+[
+  {
+    "name": "search_experimental_structures",
+    "description": "按当前任务已核验的UniProt主accession检索RCSB实验结构条目。返回PDB条目清单、官方总数、分页完整性和请求审计；达到采集上限或请求失败时必须保留未完整状态。用于取得或核验本靶点实验结构清单，不检索预测模型；搜索分数不是结构质量评分。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "uniprotAccession": {
+          "type": "string",
+          "description": "必须使用当前任务已经核验的UniProt主accession，使用大写；不能凭记忆更换蛋白或物种。",
+          "pattern": "^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$"
+        }
+      },
+      "required": ["uniprotAccession"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "get_pdb_details",
+    "description": "读取一个已由本次检索获得的PDB候选条目的PDBe summary、experiment、ligand_monomers和publications。分别返回摘要、实际分辨率、非聚合物配体、论文DOI及各接口状态；缺失字段不补造。用于核验靶点结构或候选同源模板；配体列表不能单独证明直接结合、apo/holo或药理作用。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pdbId": {
+          "type": "string",
+          "description": "必须来自当前任务结构候选清单的真实PDB编号，支持传统4字符编号及pdb_开头的8字符扩展编号。",
+          "pattern": "^(?:[1-9][A-Za-z0-9]{3}|[Pp][Dd][Bb]_[A-Za-z0-9]{8})$"
+        }
+      },
+      "required": ["pdbId"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "find_predicted_models",
+    "description": "检索当前目标蛋白已经公开、可追溯的预测模型，用于无实验结构时的替代证据。仅可选择服务端已接通的数据源，不执行新的结构预测。返回实际模型标识、来源、序列映射、版本、可用质量信息和文件链接；无命中、未配置与查询失败分别返回。ESM候选必须核验与目标序列的对应关系，不能假定Atlas条目就是本靶点模型；所有替代用途标注[推断]。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "uniprotAccession": {
+          "type": "string",
+          "description": "当前任务已核验的UniProt主accession；序列及物种由服务端从任务证据中取得，不由模型编造。",
+          "pattern": "^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["alphafold", "esm"],
+          "description": "要检索的已有模型来源。仅在对应服务端适配器已配置并可用时启用该选项。"
+        }
+      },
+      "required": ["uniprotAccession", "provider"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "search_homolog_structures",
+    "description": "用当前任务已核验蛋白的实际序列检索候选同源实验结构，作为替代模板线索；服务端从已保存的UniProt证据取得序列。返回PDB及实体/链、实际比对指标、查询条件、候选截断情况和来源审计。序列相似不能单独证明同家族、相同构象或口袋可迁移；候选需结合注释及结构详情核验，作为靶点替代用途时标注[推断]。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "uniprotAccession": {
+          "type": "string",
+          "description": "当前任务已核验的UniProt主accession，用于读取服务端已有的目标序列。",
+          "pattern": "^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$"
+        },
+        "minSequenceIdentity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "可选的序列一致性检索下限，0至1的小数，不是百分数；省略时使用服务端配置，不代表同源关系或口袋迁移的判定阈值。"
+        },
+        "maxResults": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "可选的候选条目数上限；省略时使用服务端配置。结果受限时必须披露截断，不能声称查完全部同源结构。"
+        }
+      },
+      "required": ["uniprotAccession"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "search_structure_sources",
+    "description": "通过已配置的联网搜索服务补查公开预测模型、同源结构、家族注释或结构论文线索。返回标题、URL、摘要、来源、检索时间和完整性；搜索摘要仅用于发现线索，不能当作已阅读全文或完成结构核验。优先检索官方数据库、原始论文和模型发布页；需要正文时再调用read_structure_source。此为本项目搜索门面，不是StepSearch原生工具Schema。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "围绕当前靶点、已核验accession、预测模型或候选同源结构的具体检索词，不包含密钥或整段任务数据。"
+        },
+        "maxResults": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "可选的结果数上限；省略时使用服务端配置。"
+        },
+        "domains": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {"type": "string", "format": "hostname", "maxLength": 253},
+          "description": "可选的来源域名筛选，只传主机名，不传协议或路径；实际可访问范围仍由服务端配置控制。"
+        }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_structure_source",
+    "description": "读取当前任务搜索结果或已核验数据库记录返回的公开网页，获取结构相关正文及出处，供预测模型/同源关系核验。只接受有来源依据的HTTP(S)链接，不能凭记忆猜测URL。返回标题、最终来源、读取时间、正文、截断及失败状态；页面只提供索引、无权限或正文不完整时如实说明，不能声称读过全文。此为本项目读取门面，后续映射到MCP web_fetch。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https?://",
+          "maxLength": 2048,
+          "description": "由当前任务搜索或数据库证据提供的公开HTTP(S)链接；来源、主机和重定向由执行端校验。"
+        },
+        "maxCharacters": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 20000,
+          "description": "可选的正文字符上限；省略时使用服务端配置。达到上限时标记截断，不将摘录当作完整原文。"
+        }
+      },
+      "required": ["url"],
+      "additionalProperties": false
+    }
+  }
+]
