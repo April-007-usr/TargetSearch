@@ -15,6 +15,9 @@ public class CollectionProperties {
     private Duration gwasTimeout = Duration.ofSeconds(35);
     private Duration gwasBudget = Duration.ofSeconds(90);
     private int gwasMaxAttempts = 2;
+    private int pubmedMaxRetries = 3;
+    private Duration pubmedRetryDelay = Duration.ofSeconds(1);
+    private Duration ncbiMinInterval = Duration.ofSeconds(1);
     private final Map<String, String> endpoints = new LinkedHashMap<>(Map.of(
             "hgnc", "https://rest.genenames.org",
             "uniprot", "https://rest.uniprot.org",
@@ -43,5 +46,11 @@ public class CollectionProperties {
     public void setGwasBudget(Duration value) { gwasBudget = value; }
     public int getGwasMaxAttempts() { return gwasMaxAttempts; }
     public void setGwasMaxAttempts(int value) { gwasMaxAttempts = value; }
+    public int getPubmedMaxRetries() { return pubmedMaxRetries; }
+    public void setPubmedMaxRetries(int value) { pubmedMaxRetries = value; }
+    public Duration getPubmedRetryDelay() { return pubmedRetryDelay; }
+    public void setPubmedRetryDelay(Duration value) { pubmedRetryDelay = value; }
+    public Duration getNcbiMinInterval() { return ncbiMinInterval; }
+    public void setNcbiMinInterval(Duration value) { ncbiMinInterval = value; }
     public Map<String, String> getEndpoints() { return endpoints; }
 }

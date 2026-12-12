@@ -1,0 +1,20 @@
+name: targetsearch-search
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:8888/
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+      - search-cache:/var/cache/searxng
+    cpus: 2.0
+    mem_limit: 768m
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "2"
+volumes:
+  search-cache:

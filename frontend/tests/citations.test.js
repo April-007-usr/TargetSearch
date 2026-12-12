@@ -116,3 +116,14 @@ test('a failed tool without a source URL does not borrow another call link', () 
   assert.equal(result.references[0].url, null)
   assert.match(result.references[0].note, /FAILED/)
 })
+
+test('biology tool citations use only the cited call sources and preserve batch paper links', () => {
+  const result = report('[biology-tools:1][biology-tools:2][biology-tools:3]', [source('biology-tools', [
+    { toolName: 'get_pubmed_details', status: 'SUCCESS', result: { records: [{ pmid: '101' }, { pmid: '102' }] } },
+    { toolName: 'search_biology_sources', status: 'SUCCESS', result: { records: [{ sourceUrls: ['https://example.org/biology'] }] } },
+    { toolName: 'search_biology_sources', status: 'FAILED', result: { records: [], requests: [] } },
+  ], [{ method: 'GET', url: 'https://example.org/another-call' }])])
+  assert.deepEqual(result.references[0].urls, ['https://pubmed.ncbi.nlm.nih.gov/101/', 'https://pubmed.ncbi.nlm.nih.gov/102/'])
+  assert.equal(result.references[1].url, 'https://example.org/biology')
+  assert.equal(result.references[2].url, null)
+})

@@ -1,0 +1,7 @@
+{
+  "evidenceId": "methods:interpretation",
+  "pubmed": { "source": "https://www.ncbi.nlm.nih.gov/books/NBK25499/", "scope": "检索命中、题录、摘要和全文是不同证据范围；候选相关性不是被引次数。" },
+  "annualCounts": { "source": "https://pubmed.ncbi.nlm.nih.gov/help/#searching-by-date", "scope": "按pdat逐年查询；电子和印刷日期可能跨年，年度之和不等于去重总数，失败年份不填零。" },
+  "inference": { "scope": "跨物种、KO到药理效应、机制与进场时机的外推须标[推断]，说明依据和条件。" },
+  "web": { "scope": "网页仅作补充证据；搜索摘要不等于全文，页面读取成功不等于科学事实已核验。" }
+}

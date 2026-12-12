@@ -1,0 +1,13 @@
+请依据本次已采集证据及必要的补查结果生成第二章的三个小节。
+<chapter_framework>
+{chapterFramework}
+</chapter_framework>
+<collection_evidence>
+{evidence}
+</collection_evidence>
+
+初始允许引用的证据ID：{allowedEvidenceIds}
+工具实际返回的evidenceId会动态加入引用范围，未执行或未返回的编号不可引用。PubMed题录的原始1-based索引保持不变；只引用本次确实提供的记录。2.3年度表和指标表由程序生成，不要输出表格。researchTrend包含确定性指标、完整性及计算限制，先检查能否比较，再解释具体数字，明确区分趋势事实、文献线索和待验证判断。
+检查已有证据后自主决定是否补查。没有补查需要时直接返回JSON对象，2.1和2.2字段为各节正文及引用，2.3字段为热度解读及引用。
+JSON格式示例（只示意结构，不能将示例文字当作结论）：{responseExample}
+正文中的换行和双引号必须使用合法JSON字符串转义；不要在JSON外输出解释或Markdown代码围栏。

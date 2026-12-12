@@ -29,6 +29,9 @@ public class OfficialApiHttpClient {
 
     public OfficialApiHttpClient(CollectionProperties properties) {
         this.properties = properties;
+        if (properties.getNcbiMinInterval() == null || properties.getNcbiMinInterval().compareTo(Duration.ofMillis(400)) < 0
+                || properties.getNcbiMinInterval().compareTo(Duration.ofSeconds(10)) > 0)
+            throw new IllegalArgumentException("NCBI请求最小间隔须为400ms至10s");
         if (properties.getPageSize() < 1 || properties.getPageSize() > 100
                 || properties.getMaxPages() < 1 || properties.getMaxPages() > 20
                 || properties.getTimeout().isNegative() || properties.getTimeout().isZero()
@@ -57,13 +60,34 @@ public class OfficialApiHttpClient {
 
     private JsonNode exchange(URI uri, Object body, Map<String, String> headers, List<RequestAudit> audit,
             Duration requestTimeout, Duration sourceBudget) {
+        HttpResponse<byte[]> response = exchangeResponse(uri, body, headers, audit, requestTimeout, sourceBudget, "application/json");
+        if (response.statusCode() == 204) return json.createObjectNode().put("count", 0).set("results", json.createArrayNode());
+        try {
+            JsonNode value = json.readTree(new String(response.body(), StandardCharsets.UTF_8));
+            if (value == null || value.isNull()) throw new ApiFailure("官方接口未返回有效JSON");
+            return value;
+        } catch (tools.jackson.core.JacksonException e) {
+            throw new ApiFailure("官方接口JSON解析失败");
+        }
+    }
+
+    /** XML沿用相同的限速、审计、2MB响应上限和可中断请求；解析由来源客户端负责。 */
+    public String getXml(URI uri, List<RequestAudit> audit, Duration requestTimeout, Duration sourceBudget) {
+        HttpResponse<byte[]> response = exchangeResponse(uri, null, Map.of(), audit, requestTimeout, sourceBudget, "application/xml");
+        String xml = new String(response.body(), StandardCharsets.UTF_8);
+        if (response.statusCode() == 204 || xml.isBlank()) throw new ApiFailure("官方接口未返回有效XML");
+        return xml;
+    }
+
+    private HttpResponse<byte[]> exchangeResponse(URI uri, Object body, Map<String, String> headers, List<RequestAudit> audit,
+            Duration requestTimeout, Duration sourceBudget, String accept) {
         pace(uri);
         Duration remaining = audit.isEmpty() ? sourceBudget
                 : sourceBudget.minus(Duration.between(audit.get(0).requestedAt(), Instant.now()));
         if (remaining.isZero() || remaining.isNegative()) throw new ApiFailure("本来源达到" + sourceBudget.toSeconds() + "秒采集预算，已停止后续请求");
         Duration timeout = requestTimeout.compareTo(remaining) < 0 ? requestTimeout : remaining;
         HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(timeout)
-                .header("Accept", "application/json").header("User-Agent", "TargetSearch/0.1");
+                .header("Accept", accept).header("User-Agent", "TargetSearch/0.1");
         headers.forEach(request::header);
         if (body == null) request.GET();
         else request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
@@ -75,15 +99,11 @@ public class OfficialApiHttpClient {
                     .orElse(response.headers().firstValue("x-api-version").orElse("未提供"));
             audit.set(index, new RequestAudit(body == null ? "GET" : "POST", uri.toString(), audit.get(index).requestBody(),
                     audit.get(index).requestedAt(), Instant.now(), response.statusCode(), release));
-            if (response.statusCode() == 204) return json.createObjectNode().put("count", 0).set("results", json.createArrayNode());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 boolean retryable = List.of(429, 500, 502, 503, 504).contains(response.statusCode());
                 throw new ApiFailure("HTTP " + response.statusCode(), retryable, retryAfter(response));
             }
-            byte[] bytes = response.body();
-            JsonNode value = json.readTree(new String(bytes, StandardCharsets.UTF_8));
-            if (value == null || value.isNull()) throw new ApiFailure("官方接口未返回有效JSON");
-            return value;
+            return response;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ApiFailure("采集被中断");
@@ -91,8 +111,6 @@ public class OfficialApiHttpClient {
             throw new ApiFailure("官方接口请求超时（本次上限" + timeout.toMillis() + "ms）", true, Duration.ZERO);
         } catch (IOException e) {
             throw new ApiFailure("官方接口连接或响应读取失败（" + e.getClass().getSimpleName() + "）", true, Duration.ZERO);
-        } catch (tools.jackson.core.JacksonException e) {
-            throw new ApiFailure("官方接口JSON解析失败");
         } finally {
             RequestAudit current = audit.get(index);
             if (current.retrievedAt() == null) audit.set(index, new RequestAudit(current.method(), current.url(),
@@ -126,7 +144,7 @@ public class OfficialApiHttpClient {
     }
 
     /** 整个响应体受请求超时和大小上限约束，避免只对响应头设置超时。 */
-    private static class LimitedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+    static class LimitedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
         private final CompletableFuture<byte[]> result = new CompletableFuture<>();
         private final ByteArrayOutputStream output = new ByteArrayOutputStream();
         private Flow.Subscription subscription;
@@ -149,7 +167,7 @@ public class OfficialApiHttpClient {
         public void onComplete() { result.complete(output.toByteArray()); }
     }
 
-    // 同一进程内共享速率限制；不向NCBI传密钥，使用低于3次/秒的间隔。
+    // PubMed、ClinVar与工具补查共享NCBI限速；默认至少1秒，减轻共享出口IP的限流。
     private synchronized void pace(URI uri) {
         String host = uri.getHost();
         long now = System.nanoTime();
@@ -159,7 +177,7 @@ public class OfficialApiHttpClient {
             try { java.util.concurrent.TimeUnit.NANOSECONDS.sleep(next - now); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new ApiFailure("采集被中断"); }
         }
-        if ("eutils.ncbi.nlm.nih.gov".equals(host)) nextNcbi = System.nanoTime() + 400_000_000L;
+        if ("eutils.ncbi.nlm.nih.gov".equals(host)) nextNcbi = System.nanoTime() + properties.getNcbiMinInterval().toNanos();
         if ("www.ebi.ac.uk".equals(host) && uri.getPath().contains("/gwas/")) nextGwas = System.nanoTime() + 700_000_000L;
     }
 

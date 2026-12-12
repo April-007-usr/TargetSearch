@@ -67,6 +67,46 @@ test('a failed branch keeps the successful chapter as partial output', async () 
   })
 })
 
+test('an OMIM-only gap displays completed nodes and count while retaining the original task and source statuses', async () => {
+  const omimTask = { ...task(), nodes: [
+    { nodeId: 'identity', status: 'PARTIAL' }, { nodeId: 'biology', status: 'COMPLETED' },
+    { nodeId: 'structure', status: 'COMPLETED' }, { nodeId: 'assessment', status: 'SKIPPED' },
+  ] }
+  const omimResult = { ...result, status: 'PARTIAL', sources: [
+    { source: 'omim', status: 'NOT_CONFIGURED', complete: false, records: [], limitations: ['未配置OMIM_API_KEY'] },
+    { source: 'uniprot', status: 'SUCCESS', complete: true, records: [{}] },
+  ] }
+  await mounted(async url => url.endsWith('/result') ? response({ task: omimTask, result: omimResult }) : response(omimTask), id, async ui => {
+    await until(() => ui.status.value === 'completed')
+    assert.equal(ui.onlyOmimGap.value, true)
+    assert.equal(ui.completedSteps.value, 3)
+    assert.equal(ui.displayNodeStatus(ui.task.value.nodes[0]), 'COMPLETED')
+    assert.equal(ui.task.value.status, 'PARTIAL')
+    assert.equal(ui.task.value.nodes[0].status, 'PARTIAL')
+    assert.equal(ui.result.value.sources[0].status, 'NOT_CONFIGURED')
+    assert.deepEqual(ui.result.value.sources[0].limitations, ['未配置OMIM_API_KEY'])
+    assert.equal(ui.logs.value.at(-1).detail, '本次已接入步骤已完成；OMIM未成功，详情见数据来源。')
+  })
+})
+
+test('OMIM is still ignored as a source gap but a real second-chapter model failure stays visible', async () => {
+  const latest = { ...task(), nodes: [{ nodeId: 'identity', status: 'PARTIAL' }, { nodeId: 'biology', status: 'PARTIAL' }, { nodeId: 'structure', status: 'COMPLETED' }] }
+  const failed = { ...result, sources: [{ source: 'omim', status: 'NOT_CONFIGURED', complete: false },
+    ...['hgnc','uniprot','ensembl','interpro','open-targets','open-targets-genetics','gwas','clinvar'].map(source => ({ source, status: 'SUCCESS', complete: true }))],
+    analysis: { status: 'FAILED', answer: '已保留统计表', sections: [...['1.1','1.2','1.3'].map(id => ({ id, status: 'COMPLETED' })),
+      ...['2.1','2.2','2.3'].map(id => ({ id, status: 'FAILED', message: '模型未返回约定的章节JSON对象' }))] } }
+  await mounted(async url => url.endsWith('/result') ? response({ task: latest, result: failed }) : response(latest), id, async ui => {
+    await until(() => ui.status.value === 'partial')
+    assert.equal(ui.onlyOmimGap.value, false)
+    assert.equal(ui.incompleteReason.value, '未完成章节：2.1、2.2、2.3。模型未返回约定的章节JSON对象')
+    assert.equal(ui.logs.value.at(-1).detail, ui.incompleteReason.value)
+    assert.equal(ui.result.value.sources[0].status, 'NOT_CONFIGURED')
+    assert.equal(ui.displayNodeStatus(ui.task.value.nodes[0]), 'COMPLETED')
+    assert.equal(ui.displayNodeStatus(ui.task.value.nodes[1]), 'PARTIAL')
+    assert.equal(ui.completedSteps.value, 2)
+  })
+})
+
 test('cancelling during submission waits for ID then cancels the actual backend task', async () => {
   let finishSubmit
   const calls = []

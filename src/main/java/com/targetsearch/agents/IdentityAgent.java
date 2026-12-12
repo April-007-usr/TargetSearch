@@ -75,28 +75,107 @@ public class IdentityAgent {
         Objects.requireNonNull(cancelled, "cancelled不能为空");
         long start = System.nanoTime();
         List<CompletableFuture<SectionAnalysis>> futures = new ArrayList<>();
-        for (Section section : SECTIONS) {
-            checkCancelled(cancelled);
-            try {
-                futures.add(CompletableFuture.supplyAsync(() -> {
-                    checkCancelled(cancelled);
-                    return analyzeSection(requestId, identity,
-                            sources.stream().filter(s -> section.sources().contains(s.source())).toList(), section);
-                }, llmExecutor));
-            } catch (RejectedExecutionException e) {
-                futures.add(CompletableFuture.completedFuture(new SectionAnalysis(section.id(), sectionTitle(section),
-                        "FAILED", "", 0, "分析线程池繁忙，本小节未执行", List.of())));
+        try {
+            for (Section section : SECTIONS) {
+                checkCancelled(cancelled);
+                futures.add(analyzeSectionAsync(requestId, identity, section.id(), sources, cancelled));
             }
+            CompletableFuture<Void> all = CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+            while (!all.isDone()) {
+                checkCancelled(cancelled);
+                if (analysisExecutorShutdown()) {
+                    for (int i = 0; i < futures.size(); i++) if (!futures.get(i).isDone()) {
+                        futures.get(i).cancel(true);
+                        futures.set(i, CompletableFuture.completedFuture(unavailableSection(SECTIONS.get(i).id(), "模型线程池已关闭，本小节未完成")));
+                    }
+                    break;
+                }
+                try { all.get(100, TimeUnit.MILLISECONDS); }
+                catch (TimeoutException ignored) { }
+                catch (ExecutionException error) { throw new IllegalStateException("身份分析任务执行异常"); }
+            }
+            checkCancelled(cancelled);
+            return assemble(futures.stream().map(CompletableFuture::join).toList(), elapsed(start));
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt(); throw new CancellationException("身份分析等待被中断");
+        } finally {
+            futures.forEach(future -> { if (!future.isDone()) future.cancel(true); });
         }
-        List<SectionAnalysis> sections = futures.stream().map(CompletableFuture::join).toList();
+    }
+
+    /** 唯一的小节依赖目录；采集服务只在对应快照就绪后调用analyzeSectionAsync。 */
+    public Map<String, List<String>> sectionDependencies() {
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        SECTIONS.forEach(section -> result.put(section.id(), section.sources()));
+        return Collections.unmodifiableMap(result);
+    }
+
+    public boolean analysisExecutorShutdown() { return llmExecutor.isShutdown(); }
+
+    /** 此方法仅提交任务，不等待数据或模型；取消返回Future会中断实际模型工作。 */
+    public CompletableFuture<SectionAnalysis> analyzeSectionAsync(String requestId, Identity identity, String sectionId,
+            List<SourceResult> sources, BooleanSupplier cancelled) {
+        Objects.requireNonNull(requestId); Objects.requireNonNull(identity); Objects.requireNonNull(cancelled);
+        Section section = requireSection(sectionId);
+        List<SourceResult> snapshot = sources.stream().filter(source -> section.sources().contains(source.source())).toList();
+        checkCancelled(cancelled);
+        CompletableFuture<SectionAnalysis> result = new CompletableFuture<>();
+        long queuedAt = System.nanoTime();
+        FutureTask<SectionAnalysis> task = new FutureTask<>(() -> {
+            checkCancelled(cancelled);
+            log.info("身份小节开始分析 requestId={} section={} thread={} queueWaitMs={}", requestId, sectionId, Thread.currentThread().getName(), elapsed(queuedAt));
+            try {
+                SectionAnalysis analysis = analyzeSection(requestId, identity, snapshot, section);
+                checkCancelled(cancelled);
+                return analysis;
+            } catch (CancellationException error) {
+                log.info("身份小节分析取消 requestId={} section={} thread={}", requestId, sectionId, Thread.currentThread().getName()); throw error;
+            } catch (RuntimeException error) {
+                checkCancelled(cancelled);
+                log.warn("身份小节执行异常 requestId={} section={} errorType={}", requestId, sectionId, error.getClass().getSimpleName());
+                return unavailableSection(sectionId, "本小节证据准备或分析异常，已保留其他小节");
+            }
+        }) {
+            @Override protected void done() {
+                try { result.complete(get()); }
+                catch (ExecutionException error) { result.completeExceptionally(error.getCause()); }
+                catch (CancellationException error) { result.completeExceptionally(error); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); result.completeExceptionally(error); }
+            }
+        };
+        result.whenComplete((value, error) -> { if (result.isCancelled()) task.cancel(true); });
+        try { llmExecutor.execute(task); }
+        catch (RejectedExecutionException error) {
+            result.complete(unavailableSection(sectionId, "分析线程池繁忙或已关闭，本小节未执行")); task.cancel(false);
+        }
+        return result;
+    }
+
+    public SectionAnalysis unavailableSection(String id, String message) {
+        return new SectionAnalysis(id, sectionTitle(requireSection(id)), "FAILED", "", 0, message, List.of());
+    }
+
+    public Analysis assemble(List<SectionAnalysis> completedSections, long elapsedMs) {
+        Map<String, SectionAnalysis> byId = new HashMap<>();
+        for (SectionAnalysis section : completedSections) {
+            requireSection(section.id());
+            if (byId.putIfAbsent(section.id(), section) != null) throw new IllegalArgumentException("身份分析小节编号重复");
+        }
+        if (byId.size() != SECTIONS.size()) throw new IllegalArgumentException("身份分析缺少小节结果");
+        List<SectionAnalysis> sections = SECTIONS.stream().map(section -> byId.get(section.id())).toList();
         List<InputCoverage> coverage = sections.stream().flatMap(section -> section.inputCoverage().stream()).toList();
         boolean completed = sections.stream().allMatch(section -> "COMPLETED".equals(section.status()));
         String status = completed ? "COMPLETED" : sections.stream().anyMatch(section -> "TIMED_OUT".equals(section.status())) ? "TIMED_OUT" : "FAILED";
         String answer = sections.stream().filter(section -> "COMPLETED".equals(section.status()))
                 .map(section -> section.title() + "\n" + section.answer()).collect(java.util.stream.Collectors.joining("\n\n"));
         if (!answer.isBlank()) answer = chapterFramework.lines().findFirst().orElseThrow() + "\n\n" + answer + "\n\n" + chapterFooter;
-        return new Analysis(status, answer, elapsed(start), completed ? "DeepSeek已分别生成三个小节，程序已按框架组装第一章"
+        return new Analysis(status, answer, elapsedMs, completed ? "DeepSeek已分别生成三个小节，程序已按框架组装第一章"
                 : "部分小节生成失败或超时；成功小节及采集数据已保留，请查看sections中的具体说明。未自动重试。", coverage, sections, evidenceService.interpretationGuide());
+    }
+
+    private Section requireSection(String id) {
+        return SECTIONS.stream().filter(section -> section.id().equals(id)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("未知身份分析小节"));
     }
 
     private String sectionTitle(Section section) {

@@ -6,15 +6,22 @@ import com.targetsearch.model.collection.CollectionResult;
 import com.targetsearch.model.collection.CollectionResult.*;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** 第一步的身份核验、官方数据采集与结果封装；模型分析委托IdentityAgent。 */
 @Service
 public class IdentityCollectionService {
+    private static final Logger log = LoggerFactory.getLogger(IdentityCollectionService.class);
+    private static final List<String> SOURCES = List.of("ensembl", "interpro", "open-targets", "gwas", "omim", "clinvar");
     private final TargetIdentityResolver resolver;
     private final IdentitySourceClients clients;
     private final ExecutorService executor;
@@ -80,32 +87,85 @@ public class IdentityCollectionService {
             return new CollectionResult(requestId, target, "IDENTITY_UNRESOLVED", null, elapsed(start),
                     resolved.error(), sources, List.of("身份核验未通过，未执行后续来源采集；未调用模型。"), null);
         }
-        List<CompletableFuture<SourceResult>> futures = new ArrayList<>();
-        Map<String, CompletableFuture<SourceResult>> pending = new HashMap<>();
-        for (String name : List.of("ensembl", "interpro", "open-targets", "gwas", "omim", "clinvar")) {
-            checkCancelled(cancelled);
-            try { futures.add(CompletableFuture.supplyAsync(() -> {
-                checkCancelled(cancelled);
-                return clients.collect(name, resolved.identity());
-            }, executor)); }
-            catch (RejectedExecutionException e) {
-                futures.add(CompletableFuture.completedFuture(new SourceResult(name, SourceStatus.FAILED, false, -1,
-                        List.of(), JsonMapper.builder().build().createObjectNode(), List.of(), List.of("采集线程池繁忙，本来源未执行"))));
+        AtomicBoolean stopped = new AtomicBoolean();
+        BooleanSupplier stop = () -> stopped.get() || cancelled.getAsBoolean();
+        Set<Future<?>> sourceWork = ConcurrentHashMap.newKeySet();
+        Set<CompletableFuture<SectionAnalysis>> modelWork = ConcurrentHashMap.newKeySet();
+        Map<String, CompletableFuture<SourceResult>> pending = new LinkedHashMap<>();
+        Map<String, CompletableFuture<SectionAnalysis>> sections = new LinkedHashMap<>();
+        AtomicLong firstAnalysis = new AtomicLong(), lastAnalysis = new AtomicLong();
+        Map<String, List<String>> dependencies = identityAgent.sectionDependencies();
+        Analysis analysis;
+        try {
+            for (SourceResult shared : resolved.sources()) pending.put(shared.source(), CompletableFuture.completedFuture(shared));
+            for (String name : SOURCES) pending.put(name, submitSource(name, requestId, stop, sourceWork,
+                    () -> clients.collect(name, resolved.identity())));
+            pending.put("open-targets-genetics", pending.get("open-targets").thenCompose(associations -> {
+                checkCancelled(stop);
+                return submitSource("open-targets-genetics", requestId, stop, sourceWork,
+                        () -> clients.collectGeneticEvidence(resolved.identity(), associations));
+            }));
+            for (var dependency : dependencies.entrySet()) {
+                String sectionId = dependency.getKey();
+                List<CompletableFuture<SourceResult>> inputs = dependency.getValue().stream()
+                        .map(name -> pending.getOrDefault(name, CompletableFuture.completedFuture(failed(name, "本小节依赖来源未提供")))).toList();
+                sections.put(sectionId, CompletableFuture.allOf(inputs.toArray(CompletableFuture[]::new)).thenCompose(ignored -> {
+                    checkCancelled(stop);
+                    // allOf已完成，此处只读取已完成快照，不在source/llm池等待采集。
+                    List<SourceResult> snapshot = inputs.stream().map(CompletableFuture::join).toList();
+                    log.info("身份小节依赖就绪 taskId={} section={} sources={} thread={}", requestId, sectionId, dependency.getValue(), Thread.currentThread().getName());
+                    firstAnalysis.compareAndSet(0, System.nanoTime());
+                    CompletableFuture<SectionAnalysis> model = identityAgent.analyzeSectionAsync(requestId, resolved.identity(), sectionId, snapshot, stop);
+                    modelWork.add(model);
+                    if (stop.getAsBoolean()) model.cancel(true);
+                    return model.whenComplete((value, error) -> lastAnalysis.accumulateAndGet(System.nanoTime(), Math::max));
+                }));
             }
-            pending.put(name, futures.get(futures.size() - 1));
+            List<CompletableFuture<?>> allWork = new ArrayList<>(pending.values()); allWork.addAll(sections.values());
+            CompletableFuture<Void> all = CompletableFuture.allOf(allWork.toArray(CompletableFuture[]::new));
+            while (!all.isDone()) {
+                checkCancelled(stop);
+                if (executor.isShutdown()) {
+                    pending.forEach((name, future) -> {
+                        if (!future.isDone()) future.complete(failed(name, "采集线程池已关闭，本来源未完成"));
+                    });
+                    sourceWork.forEach(future -> future.cancel(true));
+                }
+                if (identityAgent.analysisExecutorShutdown()) {
+                    sections.forEach((id, future) -> {
+                        if (!future.isDone()) future.complete(identityAgent.unavailableSection(id, "模型线程池已关闭，本小节未完成"));
+                    });
+                    modelWork.forEach(future -> { if (!future.isDone()) future.cancel(true); });
+                }
+                try { all.get(100, TimeUnit.MILLISECONDS); }
+                catch (TimeoutException ignored) { }
+                catch (ExecutionException error) { break; }
+            }
+            checkCancelled(stop);
+            for (String name : SOURCES) sources.add(sourceResult(name, pending.get(name), stop));
+            sources.add(sourceResult("open-targets-genetics", pending.get("open-targets-genetics"), stop));
+            List<SectionAnalysis> completed = new ArrayList<>();
+            for (var section : sections.entrySet()) {
+                try { completed.add(section.getValue().join()); }
+                catch (CompletionException | CancellationException error) {
+                    checkCancelled(stop);
+                    completed.add(identityAgent.unavailableSection(section.getKey(), "本小节依赖采集或分析未完成，已保留其他小节"));
+                }
+            }
+            long analysisMs = firstAnalysis.get() == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(Math.max(0, lastAnalysis.get() - firstAnalysis.get()));
+            analysis = identityAgent.assemble(completed, analysisMs);
+            checkCancelled(stop);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt(); throw new CancellationException("第一步协调等待被中断");
+        } finally {
+            stopped.set(true);
+            sourceWork.forEach(future -> future.cancel(true));
+            pending.values().forEach(future -> { if (!future.isDone()) future.cancel(true); });
+            modelWork.forEach(future -> { if (!future.isDone()) future.cancel(true); });
+            sections.values().forEach(future -> { if (!future.isDone()) future.cancel(true); });
         }
-        futures.add(pending.get("open-targets").thenApplyAsync(associations -> {
-                    checkCancelled(cancelled);
-                    return clients.collectGeneticEvidence(resolved.identity(), associations);
-                }, executor)
-                .exceptionally(e -> new SourceResult("open-targets-genetics", SourceStatus.FAILED, false, -1,
-                        List.of(), JsonMapper.builder().build().createObjectNode(), List.of(), List.of("具体遗传证据采集未能执行；关联汇总仍保留"))));
-        for (CompletableFuture<SourceResult> future : futures) sources.add(future.join());
-        checkCancelled(cancelled);
         boolean complete = sources.stream().allMatch(s -> s.complete()
                 && (s.status() == SourceStatus.SUCCESS || s.status() == SourceStatus.NO_HITS));
-        // 先等全部来源返回，再分别生成三个小节；只分析，不向模型提供工具。
-        Analysis analysis = identityAgent.analyze(requestId, resolved.identity(), sources, cancelled);
         checkCancelled(cancelled);
         boolean analyzed = "COMPLETED".equals(analysis.status());
         return new CollectionResult(requestId, resolved.identity().symbol(), complete ? "COLLECTED" : "PARTIAL",
@@ -115,6 +175,56 @@ public class IdentityCollectionService {
                 "采集完整性不代表科学证据强弱；无命中、请求失败和证据不足分别处理。",
                 "模型输入采用字段精简、全部已采集记录统计及分层代表记录；全量统计不代表模型逐条阅读原始记录。inputCoverage披露实际覆盖。",
                 "采集JSON保留原始记录与查询审计，可下载用于后续核验。"), analysis);
+    }
+
+    private CompletableFuture<SourceResult> submitSource(String name, String taskId, BooleanSupplier cancelled,
+            Set<Future<?>> work, Supplier<SourceResult> call) {
+        checkCancelled(cancelled);
+        CompletableFuture<SourceResult> result = new CompletableFuture<>();
+        FutureTask<SourceResult> task = new FutureTask<>(() -> {
+            checkCancelled(cancelled);
+            long start = System.nanoTime(); String status = "FAILED";
+            log.info("身份来源采集开始 taskId={} source={} thread={}", taskId, name, Thread.currentThread().getName());
+            try {
+                SourceResult value = Objects.requireNonNull(call.get());
+                if (!name.equals(value.source())) throw new IllegalStateException("来源标识不一致");
+                checkCancelled(cancelled); status = value.status().name(); return value;
+            } catch (CancellationException error) { status = "CANCELLED"; throw error;
+            } catch (RuntimeException error) {
+                checkCancelled(cancelled);
+                log.warn("身份来源执行异常 taskId={} source={} errorType={}", taskId, name, error.getClass().getSimpleName());
+                return failed(name, "来源执行异常，已保留其他来源；未自动重试");
+            } finally {
+                log.info("身份来源采集结束 taskId={} source={} status={} elapsedMs={} thread={}", taskId, name, status, elapsed(start), Thread.currentThread().getName());
+            }
+        }) {
+            @Override protected void done() {
+                work.remove(this);
+                try { result.complete(get()); }
+                catch (ExecutionException error) { result.completeExceptionally(error.getCause()); }
+                catch (CancellationException error) { result.completeExceptionally(error); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); result.completeExceptionally(error); }
+            }
+        };
+        work.add(task);
+        try {
+            checkCancelled(cancelled); executor.execute(task);
+        } catch (RejectedExecutionException error) {
+            result.complete(failed(name, "采集线程池繁忙或已关闭，本来源未执行")); task.cancel(false);
+        } catch (RuntimeException error) { task.cancel(true); throw error; }
+        if (cancelled.getAsBoolean()) task.cancel(true);
+        return result;
+    }
+
+    private SourceResult sourceResult(String name, CompletableFuture<SourceResult> future, BooleanSupplier cancelled) {
+        try { return future.join(); }
+        catch (CompletionException | CancellationException error) {
+            checkCancelled(cancelled); return failed(name, "来源任务被中断或未完成，已保留其他来源");
+        }
+    }
+
+    private SourceResult failed(String name, String message) {
+        return new SourceResult(name, SourceStatus.FAILED, false, -1, List.of(), JsonMapper.builder().build().createObjectNode(), List.of(), List.of(message));
     }
 
     private static void checkCancelled(BooleanSupplier cancelled) {

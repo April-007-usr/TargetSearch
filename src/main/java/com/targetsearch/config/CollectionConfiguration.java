@@ -26,12 +26,12 @@ public class CollectionConfiguration {
     }
 
     /**
-     * 执行身份门槛与第一、三步的同步协调，不能放进其子任务使用的采集/模型池。
+     * 执行身份门槛与第一、二、三步的同步协调，不能放进其子任务使用的采集/模型池。
      * 编排器用完成回调衔接分支，不在本池等待本池子任务；工作线程和队列均有界。
      */
     @Bean(destroyMethod = "shutdownNow")
     public ExecutorService workflowExecutor(
-            @Value("${research.executors.workflow.threads:2}") int threads,
+            @Value("${research.executors.workflow.threads:3}") int threads,
             @Value("${research.executors.workflow.queue-capacity:8}") int capacity) {
         return pool("research-workflow-", threads, capacity);
     }

@@ -1,0 +1,102 @@
+[
+  {
+    "name": "search_pubmed",
+    "description": "在当前已核验靶点范围内补充检索PubMed候选论文。服务端固定加入标准基因符号和有界别名，不允许更换靶点。query仅为附加检索条件，可用平衡的括号、双引号和PubMed字段标签；空字符串表示复用初始靶点检索。返回PMID、总命中数和完整性，不是摘要、论文全文或被引次数。候选相关性及物种仍需核验；优先复用已有结果，不必为走流程调用。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 150,
+          "description": "附加检索条件，例如 knockout OR mutation；空字符串使用初始检索范围。不能包含不平衡的括号、引号或控制字符。"
+        },
+        "maxResults": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 20,
+          "description": "最多返回的候选论文数，默认20；达到数量上限不代表全量文献。"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "get_pubmed_details",
+    "description": "获取本任务已知候选PMID的实际题名、摘要、发表日期和DOI。仅允许初始采集或本轮search_pubmed实际返回的PMID；不能猜测编号。优先复用已取得的完整XML记录；缺少摘要不等于论文不存在。建议每批3至5篇，过大结果会明确省略，不能引用未提供字段。此工具不提供论文全文或被引次数。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pmids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,11}$"
+          },
+          "description": "本任务已经实际检索得到的1至10个不同PMID。"
+        }
+      },
+      "required": [
+        "pmids"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "description": "通过已配置的网页搜索后端补查当前靶点的通路、组织、内源配体、表型和家族相关网页线索，默认使用自托管SearXNG。服务端加入当前标准基因符号。只返回首屏指定数量候选；搜索摘要不代表已读全文，空结果不等于全网无证据。优先官方数据库和原始论文，后续可用read_biology_source读取返回的真实URL。",
+    "name": "search_biology_sources",
+    "parameters": {
+      "additionalProperties": false,
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "minLength": 1,
+          "description": "当前靶点的补查问题或关键词，勿提供密钥。",
+          "maxLength": 300,
+          "type": "string"
+        },
+        "maxResults": {
+          "minimum": 1,
+          "maximum": 10,
+          "default": 5,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "description": "读取本任务已实际返回的结构化来源URL或已采集数据库记录链接。默认使用自有HTTP静态页面读取器，无需StepSearch订阅；只支持HTML和纯文本，不执行JavaScript，不登录，不读取PDF。不能凭记忆猜测URL或访问内网。返回标题、正文、实际URL、读取时间及截断标记；网页不等于完整论文。",
+    "name": "read_biology_source",
+    "parameters": {
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "maxCharacters": {
+          "minimum": 1000,
+          "maximum": 12000,
+          "default": 8000,
+          "type": "integer"
+        },
+        "url": {
+          "minLength": 1,
+          "description": "本任务已知的公开HTTP(S)来源URL。",
+          "maxLength": 2000,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  }
+]

@@ -24,10 +24,39 @@ spring:
 
   http:
     clients:
+      imperative:
+        # 网页读取使用独立Apache异步客户端；模型请求固定JDK，避免类路径自动切换引入底层重试。
+        factory: jdk
       connect-timeout: 10s
       read-timeout: 90s
 
 research:
+  executors:
+    workflow:
+      threads: ${RESEARCH_WORKFLOW_THREADS:3}
+      queue-capacity: ${RESEARCH_WORKFLOW_QUEUE_CAPACITY:8}
+  web-search:
+    provider: ${WEB_SEARCH_PROVIDER:searxng}
+    enabled: ${WEB_SEARCH_ENABLED:true}
+    url: ${WEB_SEARCH_URL:http://127.0.0.1:8888}
+    timeout: ${WEB_SEARCH_TIMEOUT:PT20S}
+  web-fetch:
+    provider: ${WEB_FETCH_PROVIDER:local}
+    enabled: ${WEB_FETCH_ENABLED:true}
+    timeout: ${WEB_FETCH_TIMEOUT:PT20S}
+    max-response-bytes: ${WEB_FETCH_MAX_RESPONSE_BYTES:2000000}
+    max-redirects: ${WEB_FETCH_MAX_REDIRECTS:3}
+  step-search:
+    enabled: ${STEP_SEARCH_ENABLED:true}
+    endpoint: ${STEP_SEARCH_MCP_URL:https://api.stepfun.com/step_plan/v1/mcp/web_search/mcp}
+    api-key: ${STEP_SEARCH_API_KEY:${STEP_API_KEY:}}
+    timeout: ${STEP_SEARCH_TIMEOUT:PT20S}
+  biology-agent:
+    max-format-retries: ${BIOLOGY_AGENT_MAX_FORMAT_RETRIES:3}
+    max-section-retries: ${BIOLOGY_AGENT_MAX_SECTION_RETRIES:3}
+    budget: ${BIOLOGY_AGENT_BUDGET:PT120S}
+    max-tool-calls: ${BIOLOGY_AGENT_MAX_TOOL_CALLS:6}
+    tool-timeout: ${BIOLOGY_AGENT_TOOL_TIMEOUT:PT25S}
   structure-agent:
     max-tool-calls: ${STRUCTURE_AGENT_MAX_TOOL_CALLS:6}
     tool-timeout: ${STRUCTURE_AGENT_TOOL_TIMEOUT:PT25S}
@@ -35,6 +64,9 @@ research:
   task:
     retention: ${RESEARCH_TASK_RETENTION:PT24H}
   collection:
+    pubmed-max-retries: ${PUBMED_MAX_RETRIES:3}
+    pubmed-retry-delay: ${PUBMED_RETRY_DELAY:PT1S}
+    ncbi-min-interval: ${NCBI_MIN_INTERVAL:PT1S}
     timeout: 20s
     page-size: 20
     max-pages: 20

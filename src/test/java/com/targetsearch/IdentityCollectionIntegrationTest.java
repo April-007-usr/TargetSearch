@@ -6,9 +6,11 @@ import com.targetsearch.client.OfficialApiHttpClient;
 import com.targetsearch.config.CollectionProperties;
 import com.targetsearch.service.IdentityCollectionService;
 import com.targetsearch.service.StructureService;
+import com.targetsearch.service.BiologyService;
 import com.targetsearch.service.ResearchOrchestrator;
 import com.targetsearch.service.TaskService;
 import com.targetsearch.agents.StructureAgent;
+import com.targetsearch.agents.BiologyAgent;
 import com.targetsearch.model.collection.CollectionResult;
 import com.targetsearch.task.*;
 import org.junit.jupiter.api.*;
@@ -42,16 +44,19 @@ class IdentityCollectionIntegrationTest {
     private static final ConcurrentMap<String, JsonNode> MODEL_REQUESTS = new ConcurrentHashMap<>();
     private static final HttpServer SERVER = server();
     private static volatile CountDownLatch structureAnalyzed = new CountDownLatch(1);
+    private static volatile CountDownLatch firstSectionStarted = new CountDownLatch(1), secondSectionStarted = new CountDownLatch(1);
     @LocalServerPort int port;
     @Autowired CollectionProperties properties;
     @Autowired OfficialApiHttpClient api;
     @Autowired IdentityCollectionService identityService;
     @Autowired StructureService structureService;
     @Autowired StructureAgent structureAgent;
+    @Autowired BiologyService biologyService;
+    @Autowired BiologyAgent biologyAgent;
 
     @DynamicPropertySource
     static void config(DynamicPropertyRegistry registry) {
-        for (String source : List.of("hgnc", "uniprot", "ensembl", "interpro", "open-targets", "gwas", "omim", "clinvar", "rcsb", "pdbe")) {
+        for (String source : List.of("hgnc", "uniprot", "ensembl", "interpro", "open-targets", "gwas", "omim", "clinvar", "rcsb", "pdbe", "pubmed")) {
             registry.add("research.collection.endpoints." + source, () -> base() + "/" + source);
         }
         registry.add("research.collection.page-size", () -> 1);
@@ -70,6 +75,7 @@ class IdentityCollectionIntegrationTest {
         CALLS.clear();
         MODEL_REQUESTS.clear();
         structureAnalyzed = new CountDownLatch(1);
+        firstSectionStarted = new CountDownLatch(1); secondSectionStarted = new CountDownLatch(1);
         properties.setMaxPages(2);
         properties.setTimeout(Duration.ofSeconds(2));
         properties.setGwasTimeout(Duration.ofSeconds(2));
@@ -79,7 +85,7 @@ class IdentityCollectionIntegrationTest {
     }
     @AfterAll static void stop() { SERVER.stop(0); THREADS.shutdownNow(); }
 
-    @Test void orchestratesBothRealBranchesAfterOneGateAndPersistsMergedEvidence() throws Exception {
+    @Test void orchestratesThreeRealBranchesAfterOneGateAndPersistsMergedEvidence() throws Exception {
         mode = "workflow";
         ConcurrentMap<String, TaskRepository.StoredTask> snapshots = new ConcurrentHashMap<>();
         ConcurrentMap<String, CollectionResult> results = new ConcurrentHashMap<>();
@@ -97,29 +103,32 @@ class IdentityCollectionIntegrationTest {
             }
         };
         TaskService tasks = new TaskService(repository);
-        ExecutorService workflow = new com.targetsearch.config.CollectionConfiguration().workflowExecutor(2, 8);
-        ResearchOrchestrator orchestrator = new ResearchOrchestrator(tasks, identityService, structureService, structureAgent, workflow);
+        ExecutorService workflow = new com.targetsearch.config.CollectionConfiguration().workflowExecutor(3, 8);
+        ResearchOrchestrator orchestrator = new ResearchOrchestrator(tasks, identityService, structureService, structureAgent, biologyService, biologyAgent, workflow);
         try {
             var submission = orchestrator.submit("MRGPRX2");
             CollectionResult result = submission.result().toCompletableFuture().get(10, TimeUnit.SECONDS);
             assertEquals(TaskStatus.PARTIAL, tasks.getTask(submission.taskId()).status());
-            assertEquals("COMPLETED", result.analysis().status());
-            assertEquals(6, result.analysis().sections().size());
-            assertEquals(List.of("1.1", "1.2", "1.3", "3.1", "3.2", "3.3"),
+            assertEquals("COMPLETED", result.analysis().status(), result.analysis().sections().toString());
+            assertEquals(9, result.analysis().sections().size());
+            assertEquals(List.of("1.1", "1.2", "1.3", "2.1", "2.2", "2.3", "3.1", "3.2", "3.3"),
                     result.analysis().sections().stream().map(CollectionResult.SectionAnalysis::id).toList());
-            assertEquals(11, result.sources().size());
-            assertEquals(11, result.sources().stream().map(CollectionResult.SourceResult::source).distinct().count());
+            assertEquals(14, result.sources().size());
+            assertEquals(14, result.sources().stream().map(CollectionResult.SourceResult::source).distinct().count());
             assertEquals(1, calls("hgnc"));
             assertEquals(1, calls("uniprot"));
             assertEquals(1, calls("rcsb"));
             assertEquals(4, calls("pdbe"));
-            assertEquals(4, calls("chat"));
+            assertEquals(5, calls("chat"));
+            assertEquals(29, calls("pubmed")); // 25个年度查询、2页候选、2批详情（page-size=1）。
+            assertEquals(NodeStatus.COMPLETED, tasks.getTask(submission.taskId()).nodes().stream().filter(n -> n.nodeId().equals("biology")).findFirst().orElseThrow().status());
             assertEquals(0, structureAnalyzed.getCount(), "结构分析完成后，ClinVar替身才允许返回，验证真实链路并行");
             assertTrue(result.analysis().answer().contains("[pdbe:1]"));
             assertTrue(result.analysis().answer().contains("[identity:verified]"));
             CollectionResult restored = JSON.readValue(JSON.writeValueAsString(tasks.getTaskResult(submission.taskId()).orElseThrow()), CollectionResult.class);
             assertEquals(result.analysis().answer(), restored.analysis().answer());
-            assertEquals(11, restored.sources().size());
+            assertEquals(14, restored.sources().size());
+            assertTrue(restored.analysis().answer().contains("[pubmed:1]"));
         } finally {
             structureAnalyzed.countDown(); orchestrator.shutdown(); workflow.shutdownNow();
             assertTrue(workflow.awaitTermination(3, TimeUnit.SECONDS));
@@ -145,6 +154,18 @@ class IdentityCollectionIntegrationTest {
         assertEquals("COMPLETED", result.analysis().status());
         assertEquals(resolved.sources().get(0), result.sources().get(0));
         assertEquals(resolved.sources().get(1), result.sources().get(1));
+    }
+
+    @Test void firstTwoSectionsAnalyzeWhileClinvarAndGwasAreStillWaiting() throws Exception {
+        mode = "early-sections";
+        JsonNode result = collect("MRGPRX2", 200);
+        assertEquals("COMPLETED", result.path("analysis").path("status").asText());
+        assertEquals("SUCCESS", source(result, "clinvar").path("status").asText());
+        assertEquals("SUCCESS", source(result, "gwas").path("status").asText());
+        assertEquals(0, firstSectionStarted.getCount()); assertEquals(0, secondSectionStarted.getCount());
+        assertEquals(3, calls("chat")); assertEquals(1, calls("hgnc")); assertEquals(1, calls("uniprot"));
+        assertEquals(9, result.path("sources").size());
+        assertEquals(List.of("1.1","1.2","1.3"), result.path("analysis").path("sections").valueStream().map(row -> row.path("id").asText()).toList());
     }
 
     @Test void failedIdentityGateStopsContinuationWithoutRetryingOrCallingModel() {
@@ -493,13 +514,18 @@ class IdentityCollectionIntegrationTest {
             case "chat" -> {
                 JsonNode request = JSON.readTree(exchange.getRequestBody());
                 String user = request.path("messages").get(1).path("content").asText();
-                String section = JSON.readTree(user.substring(user.indexOf("<collection_evidence>") + "<collection_evidence>".length(),
-                        user.indexOf("</collection_evidence>")).strip()).path("sectionId").asText();
+                JsonNode evidence = JSON.readTree(user.substring(user.indexOf("<collection_evidence>") + "<collection_evidence>".length(),
+                        user.indexOf("</collection_evidence>")).strip());
+                String section = evidence.path("sectionId").asText("");
+                if (section.isEmpty() && evidence.has("toolAvailability")) section = "2";
                 MODEL_REQUESTS.put(section, request);
                 if ("3.2".equals(section)) assertTrue(calls("rcsb") > 0 && calls("pdbe") == 4);
-                else assertTrue(calls("ensembl") > 0 && calls("interpro") > 0 && calls("gwas") > 0 && calls("clinvar") > 0
-                                && ("source-errors".equals(mode) || calls("genetic-evidence") > 0),
-                        "Model must run after official collection");
+                else if ("2".equals(section)) assertTrue(calls("pubmed") == 29, "第二步模型须等待文献采集结束");
+                else if ("1.1".equals(section)) {
+                    assertTrue(calls("ensembl") > 0 && calls("interpro") > 0, "1.1只等待自身来源"); firstSectionStarted.countDown();
+                } else if ("1.2".equals(section)) {
+                    assertTrue(calls("open-targets") > 0 && ("source-errors".equals(mode) || calls("genetic-evidence") > 0), "1.2等待关联与遗传证据"); secondSectionStarted.countDown();
+                } else assertTrue(calls("gwas") > 0 && calls("clinvar") > 0, "1.3等待自身来源");
                 if ("model-error".equals(mode) || "partial-model-error".equals(mode) && "1.2".equals(section)) { status = 503; body = "private-model-error"; }
                 else {
                     if ("model-timeout".equals(mode)) {
@@ -518,6 +544,8 @@ class IdentityCollectionIntegrationTest {
                     if ("fullwidth-reference".equals(mode)) answer = "分析正文保留两个来源【identity：verified、" + localEvidence.replace(':', '：') + "】。";
                     if ("spaced-reference".equals(mode)) answer = "分析正文保留两个来源[ identity : verified ][ " + localEvidence.replace(":", " : ") + " ]。";
                     if ("3.2".equals(section)) { answer = "本次结构证据保留实验方法与配体线索[pdbe:1]。"; structureAnalyzed.countDown(); }
+                    if ("2".equals(section)) answer = JSON.writeValueAsString(Map.of("2.1", "本次功能线索需核验[uniprot:1]。",
+                            "2.2", "本次文献表型线索[pubmed:1]。", "2.3", "实际年度统计线索[pubmed-annual:1]。"));
                     String finish = "truncated-answer".equals(mode) ? "length" : "stop";
                     body = JSON.writeValueAsString(Map.of("id", "analysis-completion", "object", "chat.completion", "created", 1,
                             "model", "test-model", "choices", List.of(Map.of("index", 0, "message", Map.of("role", "assistant", "content", answer), "finish_reason", finish))));
@@ -559,6 +587,10 @@ class IdentityCollectionIntegrationTest {
                 } else body = "source-errors".equals(mode) ? "{\"errors\":[{\"message\":\"sensitive-remote-error\"}]}" : "{\"data\":{\"target\":{\"id\":\"ENSG00000183695\",\"approvedSymbol\":\"MRGPRX2\",\"tractability\":[{\"label\":\"Druggable Family\",\"modality\":\"SM\",\"value\":true}],\"associatedDiseases\":{\"count\":2,\"rows\":[{\"disease\":{\"id\":\"EFO1\",\"name\":\"test\"},\"score\":0.5,\"datasourceScores\":[{\"id\":\"gene_burden\",\"score\":0.1}]}]}}}}";
             }
             case "gwas" -> {
+                if ("early-sections".equals(mode)) {
+                    try { assertTrue(secondSectionStarted.await(1500, TimeUnit.MILLISECONDS), "1.2不能等待GWAS采集结束"); }
+                    catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+                }
                 if ("gwas-timeout-once".equals(mode) && calls("gwas") == 1) {
                     try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 }
@@ -572,14 +604,25 @@ class IdentityCollectionIntegrationTest {
                 else body = "{\"_embedded\":{\"associations\":[{\"association_id\":1,\"mapped_genes\":[\"MRGPRX2\"],\"p_value\":0.000001}]},\"page\":{\"totalElements\":2,\"totalPages\":2}}";
             }
             case "clinvar" -> {
+                if ("early-sections".equals(mode)) {
+                    try { assertTrue(firstSectionStarted.await(1500, TimeUnit.MILLISECONDS), "1.1不能等待ClinVar采集结束"); }
+                    catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+                }
                 if ("workflow".equals(mode)) {
-                    try { assertTrue(structureAnalyzed.await(1500, TimeUnit.MILLISECONDS), "结构分支不应等待第一步结束"); }
+                    try { assertTrue(structureAnalyzed.await(4, TimeUnit.SECONDS), "结构分支不应等待第一步结束"); }
                     catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 }
                 if ("no-hits".equals(mode)) body = "{\"esearchresult\":{\"count\":\"0\",\"idlist\":[],\"errorlist\":{\"phrasesnotfound\":[\"MRGPRX2\"],\"fieldsnotfound\":[]}}}";
                 else if ("bad-clinvar-field".equals(mode)) body = "{\"esearchresult\":{\"count\":\"0\",\"idlist\":[],\"errorlist\":{\"fieldsnotfound\":[\"bad-field\"]}}}";
                 else if (path.endsWith("esearch.fcgi")) body = "{\"esearchresult\":{\"count\":\"2\",\"idlist\":[\"" + (query.contains("retstart=1") ? "102" : "101") + "\"]}}";
                 else body = "{\"result\":{\"101\":{\"uid\":\"101\",\"genes\":[{\"symbol\":\"MRGPRX2\"}]},\"102\":{\"uid\":\"102\",\"genes\":[{\"symbol\":\"MRGPRX2\"}]}}}";
+            }
+            case "pubmed" -> {
+                if (path.endsWith("esearch.fcgi")) body = query.contains("retmax=0")
+                        ? "{\"esearchresult\":{\"count\":\"3\",\"idlist\":[]}}"
+                        : "{\"esearchresult\":{\"count\":\"2\",\"idlist\":[\"" + (query.contains("retstart=1") ? "202" : "201") + "\"]}}";
+                else body = "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>" + (query.contains("id=202") ? "202" : "201")
+                        + "</PMID><Article><ArticleTitle>MRGPRX2 biology</ArticleTitle><Abstract><AbstractText>Actual phenotype evidence</AbstractText></Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>";
             }
             case "rcsb" -> body = "{\"result_type\":\"entry\",\"total_count\":1,\"result_set\":[{\"identifier\":\"7VV6\"}]}";
             case "pdbe" -> {

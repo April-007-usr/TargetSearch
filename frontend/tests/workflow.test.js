@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { runIdentityResearch, pollResearchTask, cancelResearchTask } from '../src/services/workflow.js'
+import { runIdentityResearch, pollResearchTask, cancelResearchTask, hasOnlyOmimGap, hasOnlyOmimIdentityGap, incompleteAnalysisReason } from '../src/services/workflow.js'
 
 const id = 'test-task'
 const result = { requestId: id, identity: { symbol: 'MRGPRX2' }, status: 'PARTIAL', sources: [{ source: 'omim', status: 'NOT_CONFIGURED', records: [] }], analysis: { status: 'COMPLETED', answer: '第一步分析' } }
@@ -13,6 +13,63 @@ function sequence(bodies, calls = []) {
     return bodies.shift()
   }
 }
+
+test('OMIM alone can be excluded from completion display without masking model or other source failures', () => {
+  const snapshot = { ...task(), nodes: [
+    { nodeId: 'identity', status: 'PARTIAL' }, { nodeId: 'biology', status: 'COMPLETED' },
+    { nodeId: 'structure', status: 'COMPLETED' }, { nodeId: 'indication', status: 'SKIPPED' },
+  ] }
+  const collected = { ...result, sources: [
+    { source: 'omim', status: 'NOT_CONFIGURED', complete: false, records: [] },
+    { source: 'uniprot', status: 'SUCCESS', complete: true, records: [{}] },
+    { source: 'pubmed-annual', status: 'SUCCESS', complete: true, records: [{}] },
+  ], analysis: { ...result.analysis, sections: [{ id: '1.1', status: 'COMPLETED' }] } }
+  const before = JSON.stringify({ snapshot, collected })
+  assert.equal(hasOnlyOmimGap(snapshot, collected), true)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, sources: [{ ...collected.sources[0], status: 'FAILED' }, ...collected.sources.slice(1)] }), true)
+  for (const source of [
+    { source: 'pubmed-annual', status: 'FAILED', complete: false },
+    { source: 'rcsb', status: 'SUCCESS', complete: false },
+    { source: 'another-optional-source', status: 'NOT_CONFIGURED', complete: false },
+  ]) assert.equal(hasOnlyOmimGap(snapshot, { ...collected, sources: [...collected.sources, source] }), false)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, analysis: { status: 'FAILED', answer: '保留正文' } }), false)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, analysis: { status: 'COMPLETED', answer: '' } }), false)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, analysis: { ...collected.analysis, sections: [{ id: '2.1', status: 'FAILED' }] } }), false)
+  assert.equal(hasOnlyOmimGap({ ...snapshot, nodes: [...snapshot.nodes, { nodeId: 'competition', status: 'FAILED' }] }, collected), false)
+  assert.equal(hasOnlyOmimGap({ ...snapshot, status: 'CANCELLED' }, collected), false)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, sources: collected.sources.slice(1) }), false)
+  assert.equal(JSON.stringify({ snapshot, collected }), before)
+})
+
+test('explicitly bounded PubMed candidates do not turn an OMIM-only exception into a failure', () => {
+  const snapshot = { ...task(), nodes: [{ nodeId: 'identity', status: 'PARTIAL' }, { nodeId: 'biology', status: 'PARTIAL' }] }
+  const candidate = { source: 'pubmed-search', status: 'SUCCESS', complete: false, total: 581,
+    records: [{ pmid: '101' }, { pmid: '102' }], metadata: { maxResults: 2 } }
+  const collected = { ...result, sources: [{ source: 'omim', status: 'FAILED', complete: false }, candidate] }
+  assert.equal(hasOnlyOmimGap(snapshot, collected), true)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, sources: [collected.sources[0], { ...candidate, records: [{}] }] }), false)
+  assert.equal(hasOnlyOmimGap(snapshot, { ...collected, sources: [collected.sources[0], { ...candidate, metadata: {} }] }), false)
+  assert.equal(hasOnlyOmimGap({ ...snapshot, nodes: [...snapshot.nodes, { nodeId: 'structure', status: 'PARTIAL' }] }, collected), false)
+})
+
+test('a model formatting failure reports the affected chapters rather than blaming OMIM', () => {
+  const analysis = { status: 'FAILED', answer: '保留年度表', sections: ['2.1','2.2','2.3'].map(id =>
+    ({ id, status: 'FAILED', message: '模型未返回约定的章节JSON对象' })) }
+  assert.equal(incompleteAnalysisReason({ ...result, analysis }), '未完成章节：2.1、2.2、2.3。模型未返回约定的章节JSON对象')
+  assert.equal(incompleteAnalysisReason(result), '')
+  assert.equal(incompleteAnalysisReason(null), '')
+})
+
+test('OMIM cannot downgrade a completed first chapter when a different chapter fails', () => {
+  const scoped = { ...result, sources: [{ source: 'omim', status: 'NOT_CONFIGURED', complete: false },
+    ...['hgnc','uniprot','ensembl','interpro','open-targets','open-targets-genetics','gwas','clinvar'].map(source => ({ source, status: 'SUCCESS', complete: true }))],
+    analysis: { status: 'FAILED', answer: '保留第一章', sections: [...['1.1','1.2','1.3'].map(id => ({ id, status: 'COMPLETED' })), { id: '2.1', status: 'FAILED' }] } }
+  assert.equal(hasOnlyOmimIdentityGap(task(), scoped), true)
+  assert.equal(hasOnlyOmimGap(task(), scoped), false)
+  const actualFailure = { ...scoped, sources: scoped.sources.map(source => source.source === 'clinvar' ? { ...source, status: 'FAILED', complete: false } : source) }
+  assert.equal(hasOnlyOmimIdentityGap(task(), actualFailure), false)
+  assert.equal(hasOnlyOmimIdentityGap(task(), { ...scoped, analysis: { ...scoped.analysis, sections: [{ id: '1.1', status: 'FAILED' }] } }), false)
+})
 
 test('submits once, polls real state and fetches result with the same task ID', async () => {
   const calls = [], progress = [], created = []

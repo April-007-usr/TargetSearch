@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { cancelResearchTask, pollResearchTask, runIdentityResearch } from '../services/workflow.js'
+import { cancelResearchTask, hasOnlyOmimGap, hasOnlyOmimIdentityGap, incompleteAnalysisReason, pollResearchTask, runIdentityResearch } from '../services/workflow.js'
 
 const savedTaskKey = 'targetsearch:last-task'
 const nodeLabels = { BLOCKED: '等待依赖', QUEUED: '等待执行', RUNNING: '执行中', COMPLETED: '已完成', PARTIAL: '部分完成', FAILED: '失败', SKIPPED: '未执行', CANCELLED: '已取消', TIMED_OUT: '超时', INTERRUPTED: '已中断' }
@@ -8,7 +8,13 @@ export function useWorkflow() {
   const target = ref('MRGPRX2'), status = ref('idle'), result = ref(null), task = ref(null), taskId = ref(null)
   const error = ref(''), logs = ref([])
   const busy = computed(() => ['running', 'cancelling'].includes(status.value))
-  const completedSteps = computed(() => task.value?.nodes.filter(node => node.status === 'COMPLETED').length || 0)
+  const onlyOmimGap = computed(() => hasOnlyOmimGap(task.value, result.value))
+  const onlyOmimIdentityGap = computed(() => hasOnlyOmimIdentityGap(task.value, result.value))
+  const incompleteReason = computed(() => ['partial', 'failed'].includes(status.value) ? incompleteAnalysisReason(result.value) : '')
+  function displayNodeStatus(node) {
+    return node.status === 'PARTIAL' && (onlyOmimGap.value || node.nodeId === 'identity' && onlyOmimIdentityGap.value) ? 'COMPLETED' : node.status
+  }
+  const completedSteps = computed(() => task.value?.nodes.filter(node => displayNodeStatus(node) === 'COMPLETED').length || 0)
   let controller, generation = 0, cancellationRequested = false
   function log(title, detail) {
     logs.value.push({ title, detail, time: new Date().toLocaleTimeString('zh-CN', { hour12: false }) })
@@ -56,11 +62,12 @@ export function useWorkflow() {
       if (current !== generation) return
       task.value = response.task; result.value = response.result
       if (response.task.status === 'CANCELLED') status.value = 'stopped'
+      else if (onlyOmimGap.value) status.value = 'completed'
       else if (response.task.status === 'PARTIAL' && response.result?.identity) status.value = 'partial'
       else if (response.completed && response.task.status === 'COMPLETED') status.value = 'completed'
       else status.value = 'failed'
       if (status.value === 'failed') error.value = response.result?.analysis?.message || response.task.message || '任务执行失败。'
-      log('本次执行结束', response.task.message)
+      log('本次执行结束', onlyOmimGap.value ? '本次已接入步骤已完成；OMIM未成功，详情见数据来源。' : incompleteReason.value || response.task.message)
     } catch (cause) {
       if (current !== generation || cause.name === 'AbortError') return
       status.value = 'failed'
@@ -95,5 +102,5 @@ export function useWorkflow() {
   })
   // 离开页面只停止轮询，后台任务保留，返回页面后可继续查询。
   onBeforeUnmount(() => { generation++; controller?.abort() })
-  return { target, status, result, task, taskId, error, logs, busy, completedSteps, generate, resume, cancel }
+  return { target, status, result, task, taskId, error, logs, busy, completedSteps, onlyOmimGap, incompleteReason, displayNodeStatus, generate, resume, cancel }
 }

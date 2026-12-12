@@ -37,6 +37,8 @@ function pdbId(value) {
 
 function recordUrl(source, record, identity) {
   switch (source) {
+    case 'pubmed':
+    case 'pubmed-search': return /^[1-9]\d{0,11}$/.test(record.pmid || '') ? `https://pubmed.ncbi.nlm.nih.gov/${record.pmid}/` : null
     case 'rcsb': return pdbId(record.identifier) ? `https://www.rcsb.org/structure/${pdbId(record.identifier)}` : null
     case 'pdbe': return pdbId(record.pdbId) ? `https://www.ebi.ac.uk/pdbe/entry/pdb/${pdbId(record.pdbId)}` : null
     case 'hgnc': return /^HGNC:\d+$/.test(record.hgnc_id || '') ? `https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/${record.hgnc_id}` : null
@@ -77,11 +79,12 @@ function resolveCitation(id, result) {
     const index = Number(suffix) - 1
     const record = Number.isSafeInteger(index) ? source.records?.[index] : null
     if (!record || typeof record !== 'object') return { label: `${name} · 记录缺失`, note: '当前结果中未找到对应原始记录，无法关联链接。', urls: [] }
-    if (sourceId === 'structure-tools') {
-      const direct = uniqueUrls([record._links?.self?.href])
+    if (['structure-tools', 'biology-tools'].includes(sourceId)) {
+      const nested = sourceId === 'biology-tools' ? (record.result?.records || []).flatMap(row => [row._links?.self?.href, recordUrl('pubmed', row), ...(row.sourceUrls || [])]) : []
+      const direct = uniqueUrls([record._links?.self?.href, ...nested])
       const audits = uniqueUrls((record.result?.requests || []).filter(request => request.method === 'GET').map(request => request.url))
       return { label: `${name} · 调用 ${suffix}`, note: `工具：${record.toolName || '未知'}；状态：${record.status || '未知'}。${record.cached ? '复用本次已采集结果。' : ''}失败或省略的数据仅支持状态与缺口说明。`,
-        urls: (direct.length ? direct : audits).slice(0, 1) }
+        urls: (direct.length ? direct : audits).slice(0, sourceId === 'biology-tools' ? 10 : 1) }
     }
     const direct = uniqueUrls([recordUrl(sourceId, record, result.identity), record._links?.self?.href])
     if (['rcsb', 'pdbe'].includes(sourceId) && !direct.length) {

@@ -1,6 +1,7 @@
 package com.targetsearch.service;
 
 import com.targetsearch.agents.StructureAgent;
+import com.targetsearch.agents.BiologyAgent;
 import com.targetsearch.model.collection.CollectionResult;
 import com.targetsearch.model.collection.CollectionResult.*;
 import com.targetsearch.task.*;
@@ -16,8 +17,9 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.function.Function;
 
-/** 共享身份门槛后并行执行第一、三步；协调回调不占线程等待同池子任务。 */
+/** 共享身份门槛后调度第一、二、三步独立分支；协调回调不占线程等待同池子任务。 */
 @Service
 public class ResearchOrchestrator {
     private static final Logger log = LoggerFactory.getLogger(ResearchOrchestrator.class);
@@ -25,6 +27,8 @@ public class ResearchOrchestrator {
     private final IdentityCollectionService identity;
     private final StructureService structure;
     private final StructureAgent structureAgent;
+    private final BiologyService biology;
+    private final BiologyAgent biologyAgent;
     private final ExecutorService executor;
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final ConcurrentMap<String, Run> pending = new ConcurrentHashMap<>();
@@ -38,15 +42,18 @@ public class ResearchOrchestrator {
         long startedAt;
         Run(String taskId) { this.taskId = taskId; }
     }
-    private record Branch(CollectionResult result, NodeStatus status) {}
+    private record Branch(String nodeId, CollectionResult result, NodeStatus status) {}
 
     public ResearchOrchestrator(TaskService tasks, IdentityCollectionService identity,
             StructureService structure, StructureAgent structureAgent,
+            BiologyService biology, BiologyAgent biologyAgent,
             @Qualifier("workflowExecutor") ExecutorService executor) {
         this.tasks = tasks;
         this.identity = identity;
         this.structure = structure;
         this.structureAgent = structureAgent;
+        this.biology = biology;
+        this.biologyAgent = biologyAgent;
         this.executor = executor;
     }
 
@@ -80,7 +87,7 @@ public class ResearchOrchestrator {
     private void start(Run run) {
         checkActive(run.taskId);
         run.startedAt = System.nanoTime();
-        ResearchTask running = tasks.updateTaskStatus(run.taskId, TaskStatus.RUNNING, "核验身份后并行执行第1、3步");
+        ResearchTask running = tasks.updateTaskStatus(run.taskId, TaskStatus.RUNNING, "核验身份后调度第1、2、3步独立分支");
         log.info("调研任务开始执行 taskId={} target={} thread={} queueWaitMs={}", run.taskId, running.target(),
                 Thread.currentThread().getName(), TimeUnit.NANOSECONDS.toMillis(run.startedAt - run.submittedAt));
         tasks.updateNodeStatus(run.taskId, "identity", 0, NodeStatus.RUNNING, "核验身份，随后采集并分析第一步", null);
@@ -96,32 +103,47 @@ public class ResearchOrchestrator {
             return;
         }
         tasks.updateNodeStatus(run.taskId, "structure", 0, NodeStatus.QUEUED, "身份已核验，等待结构分支调度", null);
+        tasks.updateNodeStatus(run.taskId, "biology", 0, NodeStatus.QUEUED, "身份已核验，等待生物学分支调度", null);
         for (var node : running.nodes()) {
-            if (!Set.of("identity", "structure").contains(node.nodeId()))
+            if (!Set.of("identity", "biology", "structure").contains(node.nodeId()))
                 tasks.updateNodeStatus(run.taskId, node.nodeId(), 0, NodeStatus.SKIPPED, "本步骤尚未接入", null);
         }
         CompletableFuture<Branch> first = branch(run, "identity", resolved,
                 () -> identity.collectAfterIdentity(running.target(), run.taskId, resolved, () -> stopped(run.taskId)));
-        CompletableFuture<Branch> third = branch(run, "structure", resolved, () -> {
-            CollectionResult collected = structure.collectAfterIdentity(running.target(), run.taskId, resolved, () -> stopped(run.taskId));
-            checkActive(run.taskId);
-            Analysis analysis;
-            try { analysis = Objects.requireNonNull(structureAgent.analyze(collected, () -> stopped(run.taskId))); }
-            catch (RuntimeException error) {
-                checkActive(run.taskId);
-                log.warn("结构模型分析异常 taskId={} errorType={}", run.taskId, error.getClass().getSimpleName());
-                analysis = failedAnalysis("structure", "结构分析执行异常，已保留采集数据；未自动重试");
-            }
-            List<SourceResult> sources = new ArrayList<>(collected.sources());
-            sources.addAll(analysis.toolSources());
-            boolean toolComplete = analysis.toolSources().stream().allMatch(SourceResult::complete);
-            return new CollectionResult(collected.requestId(), collected.target(), toolComplete ? collected.status() : "PARTIAL", collected.identity(),
-                    collected.elapsedMs() + analysis.elapsedMs(), analysis.message(), List.copyOf(sources), collected.limitations(), analysis);
-        });
-        first.thenCombine(third, (one, three) -> finish(run, resolved, one, three)).whenComplete((result, error) -> {
+        CompletableFuture<Branch> second = branch(run, "biology", resolved, () -> analyze(run, "biology", resolved,
+                biology.collectAfterIdentity(running.target(), run.taskId, resolved, () -> stopped(run.taskId)),
+                collected -> biologyAgent.analyze(collected, () -> stopped(run.taskId))));
+        CompletableFuture<Branch> third = branch(run, "structure", resolved, () -> analyze(run, "structure", resolved,
+                structure.collectAfterIdentity(running.target(), run.taskId, resolved, () -> stopped(run.taskId)),
+                collected -> structureAgent.analyze(collected, () -> stopped(run.taskId))));
+        first.thenCombine(second, List::of)
+                .thenCombine(third, (pair, three) -> finish(run, resolved, List.of(pair.get(0), pair.get(1), three)))
+                .whenComplete((result, error) -> {
             if (error != null) fail(run, error);
             else run.result.complete(result);
         });
+    }
+
+    /** 模型失败仍保留该分支采集数据；动态工具证据同时进入下载结果与引用来源。 */
+    private CollectionResult analyze(Run run, String nodeId, TargetIdentityResolver.Resolved resolved,
+            CollectionResult collected, Function<CollectionResult, Analysis> call) {
+        checkActive(run.taskId);
+        if (!run.taskId.equals(collected.requestId()) || !resolved.identity().equals(collected.identity()))
+            throw new IllegalStateException("采集返回的任务编号或身份不一致");
+        Analysis analysis;
+        try { analysis = Objects.requireNonNull(call.apply(collected)); }
+        catch (RuntimeException error) {
+            checkActive(run.taskId);
+            log.warn("分支模型分析异常 taskId={} node={} errorType={}", run.taskId, nodeId, error.getClass().getSimpleName());
+            analysis = failedAnalysis(nodeId, "模型分析执行异常，已保留采集数据；未自动重试");
+        }
+        checkActive(run.taskId);
+        List<SourceResult> sources = new ArrayList<>(collected.sources());
+        sources.addAll(analysis.toolSources());
+        boolean toolComplete = analysis.toolSources().stream().allMatch(source -> source.complete()
+                && (source.status() == SourceStatus.SUCCESS || source.status() == SourceStatus.NO_HITS));
+        return new CollectionResult(collected.requestId(), collected.target(), toolComplete ? collected.status() : "PARTIAL", collected.identity(),
+                collected.elapsedMs() + analysis.elapsedMs(), analysis.message(), List.copyOf(sources), collected.limitations(), analysis);
     }
 
     private CompletableFuture<Branch> branch(Run run, String nodeId, TargetIdentityResolver.Resolved resolved,
@@ -129,7 +151,8 @@ public class ResearchOrchestrator {
         long queuedAt = System.nanoTime();
         return schedule(run, () -> {
             checkActive(run.taskId);
-            if (nodeId.equals("structure")) tasks.updateNodeStatus(run.taskId, nodeId, 0, NodeStatus.RUNNING, "采集结构并分析证据", null);
+            if (!nodeId.equals("identity")) tasks.updateNodeStatus(run.taskId, nodeId, 0, NodeStatus.RUNNING,
+                    nodeId.equals("biology") ? "采集生物学文献并分析证据" : "采集结构并分析证据", null);
             log.info("调研分支开始 taskId={} node={} thread={} queueWaitMs={}", run.taskId, nodeId,
                     Thread.currentThread().getName(), elapsed(queuedAt));
             return Objects.requireNonNull(collect.get());
@@ -154,25 +177,24 @@ public class ResearchOrchestrator {
             var node = tasks.getTask(run.taskId).nodes().stream().filter(n -> n.nodeId().equals(nodeId)).findFirst().orElseThrow();
             tasks.updateNodeStatus(run.taskId, nodeId, node.attempt(), status, result.message(), errorMessage);
             log.info("调研分支结束 taskId={} node={} status={} elapsedMs={}", run.taskId, nodeId, status, elapsed(queuedAt));
-            return new Branch(result, status);
+            return new Branch(nodeId, result, status);
         });
     }
 
-    private CollectionResult finish(Run run, TargetIdentityResolver.Resolved resolved, Branch first, Branch third) {
+    private CollectionResult finish(Run run, TargetIdentityResolver.Resolved resolved, List<Branch> branches) {
         checkActive(run.taskId);
-        List<Branch> branches = List.of(first, third);
         Map<String, SourceResult> sources = new LinkedHashMap<>();
         resolved.sources().forEach(source -> sources.put(source.source(), source));
         Set<String> limitations = new LinkedHashSet<>();
-        limitations.add("本次仅接入第1、3步；第2、4、5、6、7步尚未接入，结果不是完整七步报告。");
+        limitations.add("本次接入第1、2、3步；第4、5、6、7步尚未接入，结果不是完整七步报告。");
         List<SectionAnalysis> sections = new ArrayList<>();
         List<InputCoverage> coverage = new ArrayList<>();
         ObjectNode guide = json.createObjectNode().put("evidenceId", "methods:interpretation");
         List<String> answers = new ArrayList<>();
         boolean analyzed = true, timedOut = false;
         long analysisElapsed = 0;
-        for (int i = 0; i < branches.size(); i++) {
-            CollectionResult result = branches.get(i).result();
+        for (Branch branch : branches) {
+            CollectionResult result = branch.result();
             result.sources().forEach(source -> sources.putIfAbsent(source.source(), source));
             limitations.addAll(result.limitations());
             Analysis analysis = result.analysis();
@@ -184,7 +206,7 @@ public class ResearchOrchestrator {
             coverage.addAll(analysis.inputCoverage());
             if (analysis.answer() != null && !analysis.answer().isBlank()) answers.add(analysis.answer());
             if (analysis.interpretationGuide() != null) {
-                String prefix = i == 0 ? "identity_" : "structure_";
+                String prefix = branch.nodeId() + "_";
                 for (var entry : analysis.interpretationGuide().properties())
                     if (!entry.getKey().equals("evidenceId")) guide.set(prefix + entry.getKey(), entry.getValue().deepCopy());
             }
@@ -192,22 +214,22 @@ public class ResearchOrchestrator {
         List<SourceResult> toolSources = branches.stream().map(b -> b.result().analysis()).filter(Objects::nonNull)
                 .flatMap(analysis -> analysis.toolSources().stream()).toList();
         Analysis merged = new Analysis(analyzed ? "COMPLETED" : timedOut ? "TIMED_OUT" : "FAILED",
-                String.join("\n\n", answers), analysisElapsed, analyzed ? "第1、3步分析已生成；其余步骤尚未接入"
+                String.join("\n\n", answers), analysisElapsed, analyzed ? "第1、2、3步分析已生成；其余步骤尚未接入"
                 : "部分分支分析失败或未完成，已保留成功章节、结构清单与原始数据；未自动重试", List.copyOf(coverage), List.copyOf(sections), guide, toolSources);
         boolean collected = branches.stream().allMatch(b -> "COLLECTED".equals(b.result().status()));
         boolean usable = branches.stream().anyMatch(b -> b.status() == NodeStatus.COMPLETED || b.status() == NodeStatus.PARTIAL);
         CollectionResult result = new CollectionResult(run.taskId, resolved.identity().symbol(), collected ? "COLLECTED" : "PARTIAL",
-                resolved.identity(), elapsed(run.startedAt), "第1、3步已结束；请结合分支状态与证据缺口阅读", List.copyOf(sources.values()),
+                resolved.identity(), elapsed(run.startedAt), "第1、2、3步已结束；请结合分支状态与证据缺口阅读", List.copyOf(sources.values()),
                 List.copyOf(limitations), merged);
         ResearchTask finished = tasks.finishTaskWithResult(run.taskId, usable ? TaskStatus.PARTIAL : TaskStatus.FAILED,
-                usable ? "第1、3步已结束；其余五步尚未接入，已保留本次结果与缺口" : "第1、3步均执行失败，已保留身份及诊断信息", result);
+                usable ? "第1、2、3步已结束；其余四步尚未接入，已保留本次结果与缺口" : "第1、2、3步均执行失败，已保留身份及诊断信息", result);
         logFinished(finished, run);
         return result;
     }
 
     private Analysis failedAnalysis(String nodeId, String message) {
-        String id = nodeId.equals("identity") ? "1" : "3";
-        String title = nodeId.equals("identity") ? "第一步 靶点身份与可药性" : "第三步 PDB 结构实查";
+        String id = switch (nodeId) { case "identity" -> "1"; case "biology" -> "2"; default -> "3"; };
+        String title = switch (nodeId) { case "identity" -> "第一步 靶点身份与可药性"; case "biology" -> "第二步 生物学与通路"; default -> "第三步 PDB 结构实查"; };
         return new Analysis("FAILED", "", 0, message, List.of(),
                 List.of(new SectionAnalysis(id, title, "FAILED", "", 0, message, List.of())), null);
     }
